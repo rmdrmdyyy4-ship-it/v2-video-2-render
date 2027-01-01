@@ -1,0 +1,113 @@
+name: Render v2 video 2
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test = still frames only; full = 20 parallel parts + final join"
+        type: choice
+        options: [test, full]
+        default: full
+
+permissions:
+  contents: read
+
+jobs:
+  test-stills:
+    name: test stills
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffmpeg -version | head -1
+      - name: Render test stills
+        run: node render.mjs stills
+      - name: Show render info
+        run: cat stills/meta.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-stills
+          path: stills/
+          retention-days: 1
+          if-no-files-found: error
+
+  part:
+    name: k${{ matrix.part }}
+    if: github.event_name == 'push' || inputs.mode == 'full'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffmpeg -version | head -1
+      - name: Render part k${{ matrix.part }}
+        run: node render.mjs part ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-k${{ matrix.part }}
+          path: |
+            part-k${{ matrix.part }}.mp4
+            part-k${{ matrix.part }}.json
+          retention-days: 1
+          if-no-files-found: error
+
+  final:
+    name: final join + audio
+    if: github.event_name == 'push' || inputs.mode == 'full'
+    needs: part
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: |
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffmpeg -version | head -1
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-k*
+          merge-multiple: true
+      - name: Render full voice + sound effects mix once
+        run: node render.mjs audio mix.wav
+      - name: Join k1..k20 in order and mux audio
+        run: node render.mjs join
+      - name: Show final info
+        run: |
+          cat final.json >> "$GITHUB_STEP_SUMMARY"
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height,r_frame_rate,nb_frames -of default=noprint_wrappers=1 final.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: |
+            final.mp4
+            final.json
+          retention-days: 1
+          if-no-files-found: error
