@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<!-- DIG SHORTS ENGINE by Pocket Theory. People: Microsoft Rocketbox (MIT). Places, materials, furniture: Poly Haven (CC0). -->
+<html lang="en"><head><meta charset="utf-8"><title>Dig Short</title>
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@900&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#17161a;color:#fff;font:600 15px system-ui;display:flex;gap:28px;justify-content:center;align-items:center;min-height:100vh;flex-wrap:wrap}
+#out{height:min(88vh,860px);aspect-ratio:9/16;border-radius:18px;background:#000}
+#ui{width:270px;display:flex;flex-direction:column;gap:12px}
+button,label{background:#ffd23f;color:#1a1a1a;border:0;border-radius:12px;padding:14px 16px;font:700 15px system-ui;cursor:pointer;text-align:center}
+button:disabled,.lock label{opacity:.4;cursor:default} label.alt,button.alt{background:#34323a;color:#fff} input[type=range]{width:100%}
+#again{background:#2fbf5b;color:#fff;border-radius:12px;padding:14px 16px;text-align:center;font-weight:700} #sheet{position:fixed;inset:0;overflow:auto;background:#111;padding:20px;text-align:center;z-index:5} #sheet img{max-width:min(1500px,96vw)}
+#msg{color:#bbb;font-weight:500;line-height:1.45;min-height:3em}
+</style>
+<script>
+/* says in plain words when the page cannot start, instead of staying on "Loading" */
+const trouble = (why) => { if (window.ENGINE) return; const m = document.getElementById('msg'); if (m) m.textContent = why ? 'The page has a mistake: ' + why + '. Copy this line, send it to Gemini and ask for the fixed file.' : 'A part of the page could not load. Check your internet, then reload the page.'; };
+window.addEventListener('error', (e) => trouble(e.message), true); window.addEventListener('unhandledrejection', (e) => trouble(e.reason?.message));
+</script>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/","mediabunny":"https://cdn.jsdelivr.net/npm/mediabunny@1.66.8/dist/bundles/mediabunny.min.mjs","aac-encoder":"https://cdn.jsdelivr.net/npm/@mediabunny/aac-encoder@1.66.8/dist/bundles/mediabunny-aac-encoder.min.mjs"}}</script>
+</head><body>
+<canvas id="out" width="1080" height="1920"></canvas>
+<div id="ui">
+  <label id="who">1. Add person<input id="people" type="file" accept=".json" hidden></label>
+  <label class="alt">2. Add voiceover<input id="file" type="file" accept="audio/*" hidden></label>
+  <button id="board" class="alt">3. Storyboard</button>
+  <button id="play" class="alt">4. Play preview</button>
+  <button id="save">5. Download video</button>
+  <a id="again" hidden>Save the video to my computer</a>
+  <input id="seek" type="range" min="0" max="1" step="0.0005" value="0">
+  <div id="msg">Loading…</div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
+import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
+import {RoundedBoxGeometry} from 'three/addons/geometries/RoundedBoxGeometry.js';
+import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
+import {GTAOPass} from 'three/addons/postprocessing/GTAOPass.js';
+import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {OutputPass} from 'three/addons/postprocessing/OutputPass.js';
+
+/* ═══════════════ ENGINE: do not edit ═══════════════ */
+const W = 1080, H = 1920, FPS = 60, $ = (id) => document.getElementById(id);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x)), lerp = (a, b, p) => a + (b - a) * p;
+const ease = (p) => (p = clamp(p), p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2); // slow-fast-slow
+const out = (p) => 1 - Math.pow(1 - clamp(p), 3);                                                // arrives softly
+const back = (p) => (p = clamp(p), 1 + 2.2 * Math.pow(p - 1, 3) + 1.2 * Math.pow(p - 1, 2));      // small overshoot
+/** 0 to 1 between second a and second b */
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const wob = (t, f = 1, seed = 0) => Math.sin(t * f * 6.283 + seed) * .6 + Math.sin(t * f * 11.7 + seed * 2) * .4;
+
+const renderer = new THREE.WebGLRenderer({antialias: true, preserveDrawingBuffer: true, powerPreference: 'high-performance'});
+renderer.setSize(W, H, false); renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1;
+const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(28, W / H, .1, 200); camera.setViewOffset(W, H, 0, H * .07, W, H); // lifts the subject above the captions
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), .03).texture; scene.environmentIntensity = .6;
+const sun = new THREE.DirectionalLight('#fff1dc', 2.6); sun.castShadow = true; sun.shadow.mapSize.set(4096, 4096); sun.shadow.bias = -.0004; sun.shadow.normalBias = .025; sun.shadow.radius = 5;
+const rim = new THREE.DirectionalLight('#cfe0ff', .5); const soft = new THREE.HemisphereLight('#fff6ea', '#b8a58c', .55); scene.add(sun, sun.target, rim, soft); // soft light keeps the inside of machines readable
+const composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(W, H, {samples: 4, type: THREE.HalfFloatType}));
+composer.setSize(W, H); composer.addPass(new RenderPass(scene, camera));
+const ao = new GTAOPass(scene, camera, W, H); ao.updateGtaoMaterial({radius: .45, distanceExponent: 1.4, thickness: 1, scale: 1.15, samples: 16}); ao.blendIntensity = .9; const puffs = []; const aoRender = ao.render.bind(ao); ao.render = (...a) => { const b = scene.background; scene.background = null; const h = puffs.filter((p) => p.visible); h.forEach((p) => { p.visible = false; }); aoRender(...a); h.forEach((p) => { p.visible = true; }); scene.background = b; }; composer.addPass(ao); // the background is hidden there because it breaks AO
+composer.addPass(new UnrealBloomPass(new THREE.Vector2(W / 2, H / 2), .12, .5, .98)); composer.addPass(new OutputPass());
+
+/* real scanned materials and photographed places (Poly Haven, CC0: free for any use) */
+const PH = 'https://dl.polyhaven.org/file/ph-assets/', loads = [], missing = [], later = (p) => { loads.push(p.catch((e) => { missing.push(1); console.warn('asset missing', e?.message ?? e); })); };
+const cache = {}, map = (url, srgb) => cache[url] ??= (() => { const t = new THREE.Texture(); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; if (srgb) t.colorSpace = THREE.SRGBColorSpace; later(new THREE.ImageLoader().setCrossOrigin('anonymous').loadAsync(url).then((i) => { t.image = i; t.needsUpdate = true; if (srgb) { const c = document.createElement('canvas'); c.width = c.height = 32; const g = c.getContext('2d'); g.drawImage(i, 0, 0, 32, 32); const d = g.getImageData(0, 0, 32, 32).data, a = [0, 0, 0]; for (let k = 0; k < d.length; k += 4) for (let q = 0; q < 3; q++) a[q] += Math.pow(d[k + q] / 255, 2.2) / 1024; t.mean = a; (t.fix ?? []).forEach((h) => h()); } })); return t; })();
+const noise = (s, lo, stretch = 1) => { const c = document.createElement('canvas'); c.width = c.height = 512; const g = c.getContext('2d'), d = g.createImageData(512, 512); let r = 7; for (let i = 0; i < 262144; i++) { r = (r * 16807) % 2147483647; const v = lo + (255 - lo) * (r / 2147483647); d.data.set([v, v, v, 255], i * 4); } g.putImageData(d, 0, 0); const k = document.createElement('canvas'); k.width = k.height = 512; const h = k.getContext('2d'); h.drawImage(c, 0, 0, 512 * s, 512 * s / stretch * stretch); h.globalAlpha = .6; h.drawImage(c, 0, 0, 512, 512, 0, 0, 512 * s * stretch, 512 * s); const t = new THREE.CanvasTexture(k); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; return t; };
+const N1 = noise(5, 165), BR = noise(1, 150, 40), std = (o) => new THREE.MeshPhysicalMaterial(o);
+/** a scanned material. size = metres that one repeat covers. color = the average colour that it gets */
+const scan = (name, size = 1, o = {}) => { const u = (k) => `${PH}Textures/jpg/1k/${name}/${name}_${k}_1k.jpg`, arm = map(u('arm')); const m = std({map: map(u('diff'), true), normalMap: map(u('nor_gl')), roughnessMap: arm, metalnessMap: arm, roughness: 1, specularIntensity: .45, metalness: o.metal ?? 0, color: o.color ?? '#b0aaa0'}); m.userData.size = size; const want = m.color.clone(), t = m.map, lum = (a) => a[0] * .21 + a[1] * .72 + a[2] * .07 + .003, h = () => { const w = [want.r, want.g, want.b], k = lum(w) / lum(t.mean), hue = o.hue ?? .35; m.color.setRGB(...w.map((v, i) => clamp(k * Math.pow(clamp((v / lum(w)) / (t.mean[i] / lum(t.mean) + .02), .3, 3), hue), .05, 9))); }; if (t.mean) h(); else (t.fix ??= []).push(h); return m; };
+const surf = (o, size = .5) => { const m = std(o); m.userData.size = size; return m; };
+const M = { // every call makes a new material, so that one part can glow alone. s = metres per repeat, c = tint
+  steel: (c = '#c9ced3') => surf({color: c, metalness: 1, roughness: .34, roughnessMap: BR}), chrome: () => surf({color: '#e6e9ec', metalness: 1, roughness: .08}), alu: (c = '#b9bdc0') => surf({color: c, metalness: .85, roughness: .55, roughnessMap: N1, bumpMap: N1, bumpScale: .35}), iron: (c = '#6b6e72') => surf({color: c, metalness: .7, roughness: .6, roughnessMap: N1, bumpMap: N1, bumpScale: .4}),
+  brass: () => surf({color: '#e0b05c', metalness: 1, roughness: .26, roughnessMap: N1}), copper: () => surf({color: '#d98a63', metalness: 1, roughness: .28, roughnessMap: N1}), gold: () => surf({color: '#e8b64c', metalness: 1, roughness: .2}),
+  paint: (c = '#c8402f', rough = .38) => surf({color: c, roughness: rough, clearcoat: .6, clearcoatRoughness: .22, roughnessMap: N1}), plastic: (c = '#2a2c2f') => surf({color: c, roughness: .46, roughnessMap: N1}), rubber: (c = '#1d1e20') => surf({color: c, roughness: .82, bumpMap: N1, bumpScale: .3}), ceramic: (c = '#f1eee6') => surf({color: c, roughness: .16, clearcoat: .8, clearcoatRoughness: .08}),
+  matte: (c) => surf({color: c, roughness: .9, bumpMap: N1, bumpScale: .3}), cut: (c = '#c2553c') => surf({color: c, roughness: .6, side: THREE.DoubleSide}),
+  glass: (c = '#ffffff') => surf({color: c, roughness: .03, transparent: true, opacity: .16, metalness: 0, envMapIntensity: 1.6, depthWrite: false, side: THREE.DoubleSide}), water: (c = '#4fa9c9', o = .62) => surf({color: c, roughness: .06, transparent: true, opacity: o, clearcoat: 1, clearcoatRoughness: .04, envMapIntensity: 1.3, normalMap: waves, normalScale: new THREE.Vector2(.25, .25)}, 1.6),
+  light: (c = '#ffe2a8', i = 2.4) => new THREE.MeshStandardMaterial({color: c, emissive: c, emissiveIntensity: i}),
+  wood: (s = 1.4, c = '#b98350') => scan('wood_table_worn', s, {color: c, hue: .7}), planks: (s = 2, c = '#ab8a66') => scan('weathered_brown_planks', s, {color: c}), parquet: (s = 2, c = '#bd9467') => scan('laminate_floor_02', s, {color: c}), concrete: (s = 2.5, c = '#bdb7ac') => scan('concrete_wall_009', s, {color: c}), floor: (s = 3, c = '#aba69c') => scan('concrete_floor', s, {color: c}), plaster: (s = 2.5, c = '#e8dfcf') => scan('white_plaster_02', s, {color: c}), brick: (s = 1.6, c = '#a9583f') => scan('red_brick', s, {color: c}), tiles: (s = 1.6, c = '#cfc9be') => scan('floor_tiles_06', s, {color: c}), marble: (s = 1.6, c = '#e6e1da') => scan('marble_01', s, {color: c}), roof: (s = 2, c = '#b8653f') => scan('clay_roof_tiles_02', s, {color: c}),
+  rust: (s = 1.5, c = '#8f5b3c') => scan('rusty_metal_02', s, {color: c, metal: .8}), plate: (s = 1.2, c = '#b3b7ba') => scan('metal_plate_02', s, {color: c, metal: .8, hue: .8}), corrugated: (s = 2, c = '#a2a8ab') => scan('corrugated_iron', s, {color: c, metal: .7}), fabric: (s = .6, c = '#8a7a66') => scan('denmin_fabric_02', s, {color: c, hue: 1}),
+  soil: (s = 2.5, c = '#6e4c34') => scan('brown_mud_dry', s, {color: c}), rock: (s = 3, c = '#928a7e') => scan('rock_face_03', s, {color: c}), gravel: (s = 2, c = '#a0998e') => scan('gravel_concrete_03', s, {color: c}), grass: (s = 2, c = '#3f6a1c') => scan('leafy_grass', s, {color: c, hue: 1}), forestfloor: (s = 2.5, c = '#7d6246') => scan('forrest_ground_01', s, {color: c}), sand: (s = 2.5, c = '#dcc094') => scan('coast_sand_01', s, {color: c}), snow: (s = 2.5, c = '#f1f3f6') => scan('snow_02', s, {color: c}), asphalt: (s = 2.5, c = '#5b5c5e') => scan('asphalt_02', s, {color: c}),
+};
+const waves = (() => { const n = 256, c = document.createElement('canvas'); c.width = c.height = n; const g = c.getContext('2d'), d = g.createImageData(n, n), h = (x, y) => { let v = 0; for (const [a, b, p, q] of [[1, 2, 0, 1], [3, -1, 1, .6], [-2, 5, 2, .4], [6, 3, 4, .25], [-7, 4, 1, .2]]) v += Math.sin((a * x + b * y) / n * 6.2832 + p) * q; return v; }; for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const dx = (h(x + 1, y) - h(x - 1, y)) * 9, dy = (h(x, y + 1) - h(x, y - 1)) * 9, l = Math.hypot(dx, dy, 1); d.data.set([128 - dx / l * 127, 128 - dy / l * 127, 128 + 127 / l, 255], (y * n + x) * 4); } g.putImageData(d, 0, 0); const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t; })();
+/* gives every surface real-size textures, whatever its shape */
+const realUV = (geo, size, round) => { const p = geo.attributes.position, n = geo.attributes.normal; if (!p || !n) return; const u = new Float32Array(p.count * 2), old = geo.attributes.uv; for (let i = 0; i < p.count; i++) { const x = p.getX(i), y = p.getY(i), z = p.getZ(i), a = Math.abs(n.getX(i)), b = Math.abs(n.getY(i)), c = Math.abs(n.getZ(i)); if (round && b < .8 && old) { u[i * 2] = old.getX(i) * 6.2832 * round / size; u[i * 2 + 1] = y / size; } else if (b >= a && b >= c) { u[i * 2] = x / size; u[i * 2 + 1] = z / size; } else if (a >= c) { u[i * 2] = z / size; u[i * 2 + 1] = y / size; } else { u[i * 2] = x / size; u[i * 2 + 1] = y / size; } } geo.setAttribute('uv', new THREE.BufferAttribute(u, 2)); };
+let layer = 0;
+const put = (geo, mat, x = 0, y = 0, z = 0, parent = scene) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); m.castShadow = !mat.transparent; m.receiveShadow = true; if (mat.userData.size) realUV(geo, mat.userData.size, geo.userData.round); mat.polygonOffset = true; mat.polygonOffsetFactor = 0; mat.polygonOffsetUnits = -(layer = (layer + 1) % 24) * 2; /* surfaces at the same height never flicker */ parent.add(m); return m; };
+const group = (x = 0, y = 0, z = 0, parent = scene) => { const g = new THREE.Group(); g.position.set(x, y, z); parent.add(g); return g; };
+/** rounded box, centred */ const box = (w, h, d, mat, x, y, z, parent, r = .03) => put(new RoundedBoxGeometry(w, h, d, 4, Math.min(r, w / 2.01, h / 2.01, d / 2.01)), mat, x, y, z, parent);
+/** cylinder, axis 'x' | 'y' | 'z' */ const cyl = (r, h, mat, x, y, z, parent, axis = 'y', r2 = r) => { const k = new THREE.CylinderGeometry(r2, r, h, 96); k.userData.round = Math.max(r, r2); const m = put(k, mat, x, y, z, parent); if (axis === 'x') m.rotation.z = Math.PI / 2; if (axis === 'z') m.rotation.x = Math.PI / 2; return m; };
+const ball = (r, mat, x, y, z, parent) => put(new THREE.SphereGeometry(r, 64, 40), mat, x, y, z, parent);
+const ring = (r, tube, mat, x, y, z, parent) => put(new THREE.TorusGeometry(r, tube, 24, 120), mat, x, y, z, parent);
+const V = (p) => new THREE.Vector3(...p);
+/** anything round, turned on a lathe: pots, bottles, tanks, domes, wheels, columns, bells.
+ *  prof = outside line from bottom to top: [[radius, height], ...]. Start at radius 0 for a closed bottom.
+ *  o.wall = wall thickness (hollow); leave it out for a solid. o.cut = opening in radians (1.6 = a clear cutaway), o.at = direction of the opening (0 = towards the camera). The cut faces get o.cutMat. o.smooth = true rounds the line */
+const turned = (prof, mat, x = 0, y = 0, z = 0, parent = scene, o = {}) => {
+  const {wall = 0, cut = 0, at = 0, smooth = false} = o, g = group(x, y, z, parent); let P = prof.map(([a, b]) => new THREE.Vector2(a, b)); if (smooth) P = new THREE.SplineCurve(P).getPoints(P.length * 10).map((v) => (v.x = Math.max(0, v.x), v));
+  const inner = wall ? P.map((v, i) => { const a = P[Math.max(0, i - 1)], b = P[Math.min(P.length - 1, i + 1)], n1 = v.clone().sub(a), n2 = b.clone().sub(v); if (!n1.lengthSq()) n1.copy(n2); if (!n2.lengthSq()) n2.copy(n1); n1.normalize(); n2.normalize(); const m = new THREE.Vector2(-n1.y - n2.y, n1.x + n2.x).normalize(), k = wall / Math.max(.45, m.x * -n1.y + m.y * n1.x); return new THREE.Vector2(Math.max(0, v.x + m.x * k), v.y + (v.x < 1e-6 ? Math.abs(wall) : m.y * k)); }).reverse() : [new THREE.Vector2(0, P.at(-1).y), new THREE.Vector2(0, P[0].y)];
+  const loop = [...P, ...inner, P[0].clone()].filter((v, i, a) => !i || v.distanceTo(a[i - 1]) > 1e-5), hard = []; loop.forEach((v, i) => { hard.push(v); const a = loop[i - 1], b = loop[i + 1]; if (a && b && v.clone().sub(a).normalize().dot(b.clone().sub(v).normalize()) < .9) hard.push(v.clone()); });
+  const lathe = new THREE.LatheGeometry(hard, 128, at + cut / 2, Math.PI * 2 - cut); lathe.userData.round = Math.max(...P.map((v) => v.x)); g.body = put(lathe, mat, 0, 0, 0, g);
+  if (cut) { const cm = o.cutMat ?? M.cut(), sh = new THREE.Shape(loop.slice(0, -1)); [at + cut / 2, at - cut / 2].forEach((a) => { const c = put(new THREE.ShapeGeometry(sh), cm, 0, 0, 0, g); c.rotation.y = a - Math.PI / 2; }); } return g; };
+/** flat shape with thickness and soft edges: points [[x, y], ...], holes = [[[x, y], ...], ...]. Faces the camera */
+const sheet = (pts, depth, mat, x = 0, y = 0, z = 0, parent = scene, holes = []) => { const sh = new THREE.Shape(pts.map(([a, b]) => new THREE.Vector2(a, b))); holes.forEach((h) => sh.holes.push(new THREE.Path(h.map(([a, b]) => new THREE.Vector2(a, b))))); const b = Math.min(.02, depth / 5), k = new THREE.ExtrudeGeometry(sh, {depth: depth - 2 * b, bevelSize: b, bevelThickness: b, bevelSegments: 3, curveSegments: 32}); k.translate(0, 0, -depth / 2 + b); return put(k, mat, x, y, z, parent); };
+/** gear facing the camera. Turn it with g.rotation.z. Two gears mesh when their distance is r1 + r2 and turned = -other * teeth1 / teeth2 */
+const gear = (teeth, r, w, mat, x, y, z, parent, hole = r * .25) => { const p = [], t = r * 2 / teeth * 1.0; for (let i = 0; i < teeth; i++) for (const [a, q] of [[-.27, -t * .6], [-.14, t * .5], [.14, t * .5], [.27, -t * .6]]) { const k = (i + a) / teeth * Math.PI * 2; p.push([Math.cos(k) * (r + q), Math.sin(k) * (r + q)]); } return sheet(p, w, mat, x, y, z, parent, [Array.from({length: 40}, (_, i) => [Math.cos(i / 40 * 6.2832) * hole, Math.sin(i / 40 * 6.2832) * hole])]); };
+/** bent pipe, hose, wire or rail through points */
+const pipe = (pts, r, mat, parent = scene, closed = false) => { const c = new THREE.CatmullRomCurve3(pts.map(V), closed, 'catmullrom', .35), k = new THREE.TubeGeometry(c, pts.length * 24, r, 28, closed); const m = put(k, mat, 0, 0, 0, parent); m.curve = c; return m; };
+/** coil spring standing on y = 0. s.squeeze(height) */
+const spring = (r, h, turns, wire, mat, x, y, z, parent) => { const pts = Array.from({length: turns * 16 + 1}, (_, i) => V([Math.cos(i / 16 * 6.2832) * r, i / (turns * 16) * h, Math.sin(i / 16 * 6.2832) * r])), m = put(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), turns * 40, wire, 16), mat, x, y, z, parent); m.squeeze = (q) => { m.scale.y = q / h; }; return m; };
+/** something flowing along a path: water, air, fuel, blood, electricity. f = flow(points, 40, .05, M.water()); in update: f.at(t, amount 0..1, speed) */
+const flow = (pts, n = 40, r = .05, mat = M.water(), parent = scene, spread = .5) => { const c = new THREE.CatmullRomCurve3(pts.map(V), false, 'catmullrom', .35), m = new THREE.InstancedMesh(new THREE.SphereGeometry(r, 20, 14), mat, n), o = new THREE.Object3D(); m.frustumCulled = false; parent.add(m); const core = mat.transparent && spread <= 1 ? put(new THREE.TubeGeometry(c, pts.length * 24, r * 1.25, 20), M.water('#5fb6d6', .7), 0, 0, 0, parent) : null, full = core?.geometry.index.count ?? 0; /* a solid stream with bubbles in it */ m.at = (t, amount = 1, speed = .4) => { m.visible = amount > .01; if (core) { core.visible = m.visible; core.geometry.setDrawRange(0, Math.floor(full * clamp(amount) / 6) * 6); core.material.normalMap.offset.set(t * .05, t * .08); } for (let i = 0; i < n; i++) { const q = (t * speed + i / n) % 1; c.getPointAt(q, o.position); o.position.x += Math.sin(i * 2.4 + t * 3) * r * spread * 2; o.position.y += Math.cos(i * 1.7 + t * 2) * r * spread; o.position.z += Math.cos(i * 3.1 + t * 3) * r * spread * 2; o.scale.setScalar((core ? .45 : 1) * (.6 + .5 * Math.abs(Math.sin(i * 5.3))) * Math.min(1, q * 12, (1 - q) * 12) * (i / n < amount ? 1 : 0.0001)); o.updateMatrix(); m.setMatrixAt(i, o.matrix); } m.instanceMatrix.needsUpdate = true; }; return m; };
+/** open water: a lake or sea around the scene. w.at(t) moves it */
+const sea = (y = 0, c = '#2b7f9e', o = .82, size = 60) => { const mat = M.water(c, o); mat.normalMap = waves.clone(); mat.normalMap.needsUpdate = true; mat.normalScale.set(.5, .5); const m = put(new THREE.CircleGeometry(size / 2, 96), mat, 0, y, 0); m.rotation.x = -Math.PI / 2; m.at = (t) => mat.normalMap.offset.set(t * .025, t * .04); return m; };
+/** a cut-out block of ground, to show what is under the surface: top and earth material, y = surface */
+const ground = (w, d, h, topMat, earthMat, x = 0, y = 0, z = 0, parent = scene) => { const g = group(x, y, z, parent); box(w, h, d, earthMat, 0, -h / 2 - .06, 0, g, .02); box(w + .02, .12, d + .02, topMat, 0, -.06, 0, g, .02); return g; };
+/** x-ray: ghost(part, 0..1) makes a part see-through (0 = solid, 1 = almost gone) so that you can see inside */
+const ghost = (o, k) => o.traverse((m) => { if (m.isMesh) { const q = m.material; q.userData.op ??= q.opacity; const tr = q.userData.tr ??= q.transparent, on = k > .01; if (q.transparent !== (tr || on)) { q.transparent = tr || on; q.needsUpdate = true; } q.opacity = q.userData.op * (1 - k * .88); q.depthWrite = !on && !tr; m.castShadow = !tr && k < .5; } });
+/** rope, cable or rod between two points. Move it later with rod.set(a, b) */
+const rod = (r, mat, parent = scene) => { const m = put(new THREE.CylinderGeometry(r, r, 1, 20), mat, 0, 0, 0, parent), u = new THREE.Vector3(0, 1, 0), v = new THREE.Vector3(); m.set = (a, b) => { v.set(b[0] - a[0], b[1] - a[1], b[2] - a[2]); const l = v.length() || 1e-4; m.position.set((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2); m.scale.set(1, l, 1); m.quaternion.setFromUnitVectors(u, v.divideScalar(l)); }; return m; };
+/** colour glow on a part: tint(part, NEW, 0..1). Use NEW when a part arrives, DANGER while something goes wrong */
+const NEW = '#19d3ff', DANGER = '#ff2b2b';
+const tint = (o, c, a) => o.traverse((m) => { if (m.isMesh && m.material.emissive && !(m.material.emissiveIntensity > 1.5)) { m.material.emissive.set(c); m.material.emissiveIntensity = a * (c === NEW ? .2 : .42); } });
+/** a part arrives: slides in from [dx,dy,dz], glows NEW, settles into its real colour. Give it the start second. Hidden before. */
+const arrive = (o, t, at, from = [0, 3, 0], dur = .7) => { if (!o.home) o.home = o.position.clone(); const p = out(seg(t, at, at + dur)); o.visible = t >= at; o.position.set(o.home.x + from[0] * (1 - p), o.home.y + from[1] * (1 - p), o.home.z + from[2] * (1 - p)); tint(o, NEW, p < .02 ? 0 : 1 - ease(seg(t, at + dur + .5, at + dur + 1.3))); return p; };
+/** burst of sparks at a point */
+const sparks = (n = 60, color = '#ffc04d') => { const m = new THREE.InstancedMesh(new THREE.SphereGeometry(.018, 8, 6), new THREE.MeshBasicMaterial({color: new THREE.Color(color).multiplyScalar(3)}), n), o = new THREE.Object3D(); m.frustumCulled = false; scene.add(m); m.at = (x, y, z, k) => { m.visible = k > 0 && k < 1; for (let i = 0; i < n; i++) { const a = i * 2.399, v = .5 + ((i * 37) % 17) / 14, q = (k * 2 + i / n) % 1; o.position.set(x + Math.cos(a) * v * q * .8, y + v * q * .9 - q * q * 1.5, z + Math.sin(a) * v * q * .7); o.scale.setScalar(1.3 * (1 - q)); o.updateMatrix(); m.setMatrixAt(i, o.matrix); } m.instanceMatrix.needsUpdate = true; }; m.visible = false; return m; };
+/** soft steam, smoke or dust. const s = steam(); then in update: s.at(t, [x,y,z], amount 0..1, {up: 1.5, spread: .4, size: .5, dir: [0,1,0]}). For a sealed pot use a small up, for a jet a big up and a small spread */
+const steam = (n = 26, color = '#ffffff', glow = false) => { const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'); [[64, 64, 60, .55], [44, 54, 34, .35], [84, 58, 36, .35], [62, 84, 34, .3]].forEach(([x, y, q, a]) => { const k = g.createRadialGradient(x, y, 0, x, y, q); k.addColorStop(0, `rgba(255,255,255,${a})`); k.addColorStop(1, 'rgba(255,255,255,0)'); g.fillStyle = k; g.fillRect(0, 0, 128, 128); }); const tx = new THREE.CanvasTexture(c), o = group(); const sp = Array.from({length: n}, () => { const m = new THREE.Sprite(new THREE.SpriteMaterial({map: tx, color, transparent: true, depthWrite: false, blending: glow ? THREE.AdditiveBlending : THREE.NormalBlending})); if (glow) m.material.color.multiplyScalar(2.2); o.add(m); puffs.push(m); return m; });
+  o.at = (t, p, amount = 1, {up = 1.5, spread = .4, size = .5, dir = [0, 1, 0], speed = .55} = {}) => sp.forEach((m, i) => { const q = (t * speed + i / n) % 1, a = i * 2.399, w = spread * (.25 + q); m.visible = amount > .01; m.position.set(p[0] + dir[0] * up * q + Math.cos(a + t * .6) * w * .6, p[1] + dir[1] * up * q + Math.sin(a * 1.7) * w * .25, p[2] + dir[2] * up * q + Math.sin(a + t * .5) * w * .6); m.scale.setScalar(size * (.45 + q)); m.material.rotation = a + t * .4 * (i % 2 ? 1 : -1); m.material.opacity = amount * .92 * Math.sin(Math.PI * Math.min(1, q * 1.05)); }); return o; };
+/** fire or an explosion: same controls as steam. const f = flame(); f.at(t, [x, y, z], amount, {up: .6, spread: .3, size: .5, speed: 1.6}) */
+const flame = (n = 34, color = '#ff7a1f') => steam(n, color, true);
+/** a real photographed place, out of focus behind the machine. place('kitchen'), or place('field', {top: M.soil(), turn: 40, sun: 20}).
+ *  Indoor: kitchen home bathroom workshop garage factory hangar lab studio. Outdoor: city street building garden field forest mountain beach desert snow cave sky.
+ *  The machine stands on y = 0. top = another ground material (false = no ground), turn = degrees to show another side of the place, y = height of the ground (with a cut-out ground block: y = minus its depth, so that the block stands on it), blur 0..1, table: true = stand on a wooden table */
+const sky = (() => { const m = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), new THREE.ShaderMaterial({side: THREE.BackSide, depthWrite: false, depthTest: false, uniforms: {tx: {value: null}, yaw: {value: 0}, u0: {value: .5}, wide: {value: 2.6}, gain: {value: 1}, blur: {value: .0035}, tilt: {value: 0}}, vertexShader: 'varying vec3 d; void main(){ d = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.); }',
+  fragmentShader: 'uniform sampler2D tx; uniform float yaw, u0, wide, gain, tilt; varying vec3 d; void main(){ vec3 n = normalize(d); float az = atan(n.x, -n.z) + yaw; az = mod(az + 3.14159265, 6.2831853) - 3.14159265; float el = asin(clamp(n.y, -1., 1.)); vec2 c = vec2(u0 + (az * wide - yaw) / 6.2831853, .5 + clamp(el * wide * .9 + tilt, -1.45, 1.45) / 3.14159265); gl_FragColor = vec4(texture2D(tx, vec2(fract(c.x), clamp(c.y, .002, .998))).rgb * gain, 1.); }'})); m.renderOrder = -100; m.frustumCulled = false; m.visible = false; m.scale.setScalar(50); m.onBeforeRender = (_, __, c) => {}; scene.add(m); puffs.push(m); return m; })();
+/* out-of-focus photo, computed once */
+const defocus = (t, blur) => { const rt = new THREE.WebGLRenderTarget(2048, 1024, {type: THREE.HalfFloatType, depthBuffer: false}); rt.texture.wrapS = THREE.RepeatWrapping; const q = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({depthTest: false, uniforms: {tx: {value: t}, blur: {value: blur}}, vertexShader: 'varying vec2 c; void main(){ c = uv; gl_Position = vec4(position.xy, 0., 1.); }', fragmentShader: 'uniform sampler2D tx; uniform float blur; varying vec2 c; void main(){ vec3 s = vec3(0.); float w = 0.; for (int i = 0; i < 160; i++) { float q = sqrt((float(i) + .5) / 160.), a = float(i) * 2.39996; vec3 k = texture2D(tx, vec2(fract(c.x + cos(a) * q * blur), clamp(c.y + sin(a) * q * blur * 2., .002, .998))).rgb; k = pow(k, vec3(2.2)); float g = .5 + 1.6 * dot(k, k); s += k * g; w += g; } gl_FragColor = vec4(s / w, 1.); }'})); q.frustumCulled = false; const sc = new THREE.Scene(); sc.add(q); const tm = renderer.toneMapping; renderer.toneMapping = THREE.NoToneMapping; renderer.setRenderTarget(rt); renderer.render(sc, camera); renderer.setRenderTarget(null); renderer.toneMapping = tm; return rt.texture; };
+const PLACES = {kitchen: ['studio_country_hall', .56, () => M.parquet()], home: ['photo_studio_loft_hall', .55, () => M.parquet(2, '#8a5a3f'), true], bathroom: ['modern_bathroom', .52, () => M.tiles()], workshop: ['machine_shop_02', .62, () => M.floor()], garage: ['autoshop_01', .5, () => M.floor()], factory: ['peppermint_powerplant', .55, () => M.floor()], hangar: ['small_hangar_01', .45, () => M.floor()], lab: ['vintage_measuring_lab', .5, () => M.tiles(1.6, '#98a08f'), true], studio: ['studio_small_09', .12, () => M.matte('#d9cdb8')], city: ['canary_wharf', .4, () => M.concrete(3)], street: ['wide_street_01', .8, () => M.asphalt()], building: ['construction_yard', .45, () => M.gravel()], garden: ['symmetrical_garden_02', .5, () => M.grass(), true], field: ['noon_grass', .3, () => M.grass(), true], forest: ['forest_slope', .5, () => M.forestfloor(), true], mountain: ['alps_field', .45, () => M.grass(), true], beach: ['spiaggia_di_mondello', .5, () => M.sand()], desert: ['goegap', .4, () => M.sand(2.5, '#dba271')], snow: ['snowy_park_01', .2, () => M.snow()], cave: ['cave_wall', .5, () => M.rock()], sky: ['kloofendal_48d_partly_cloudy_puresky', .4, () => false]};
+const place = (name = 'studio', o = {}) => { const [file, u, floor, own] = PLACES[name] ?? PLACES.studio, a = (u - .25) * Math.PI * 2 + (o.turn ?? 0) * Math.PI / 180, U = sky.material.uniforms; scene.environmentRotation.y = a; scene.background = new THREE.Color('#cdbb9c'); U.u0.value = u + (o.turn ?? 0) / 360; U.blur.value = .012 * (o.blur ?? .3); U.tilt.value = name === 'sky' ? .45 : 0; const top = o.top === undefined ? floor() : o.top;
+  later(new THREE.ImageLoader().setCrossOrigin('anonymous').loadAsync(`https://cdn.polyhaven.com/asset_img/primary/${file}.png?width=4096&format=webp`).then((i) => { const pre = document.createElement('canvas'); pre.width = i.width; pre.height = i.height; const pg = pre.getContext('2d'); pg.filter = 'blur(2.5px)'; pg.drawImage(i, 0, 0); const t = new THREE.Texture(pre); t.generateMipmaps = false; t.minFilter = THREE.LinearFilter; t.wrapS = THREE.RepeatWrapping; t.needsUpdate = true; U.tx.value = defocus(t, U.blur.value); sky.visible = true;
+    const c = document.createElement('canvas'); c.width = 64; c.height = 32; const g = c.getContext('2d', {willReadFrequently: true}); g.drawImage(i, 0, 0, 64, 32); const avg = (y0, y1) => { const m = [0, 0, 0]; let n = 0; for (let y = y0; y < y1; y++) for (let k = -5; k <= 5; k++) { const p = g.getImageData((Math.round(U.u0.value * 64) + k + 128) % 64, y, 1, 1).data; for (let q = 0; q < 3; q++) m[q] += Math.pow(p[q] / 255, 2.2); n++; } return m.map((v) => v / n); }, lum = (m) => m[0] * .21 + m[1] * .72 + m[2] * .07;
+    U.gain.value = clamp(.34 / Math.max(.02, lum(avg(8, 24))), .7, 2.4) * (o.bright ?? 1); if (top && !own && o.top === undefined && top.map) { const w = avg(22, 28), k = clamp(lum(w) * U.gain.value * .42, .06, .3) / Math.max(.01, lum(w)), want = w.map((v) => v * k); const h = () => { const q = lum(want) / Math.max(.004, lum(top.map.mean)); top.color.setRGB(...want.map((v, j) => clamp(q * Math.pow((v / lum(want)) / (top.map.mean[j] / lum(top.map.mean) + .02), .75), .05, 9))); }; top.map.mean ? h() : (top.map.fix ??= []).push(h); } }));
+  later(new RGBELoader().loadAsync(`${PH}HDRIs/hdr/1k/${file}_1k.hdr`).then((t) => { t.mapping = THREE.EquirectangularReflectionMapping; const d = t.image.data; const iw = t.image.width, ih = t.image.height; let sum = 0, n = 0; for (let y = 0; y < ih / 2; y += 4) for (let x = 0; x < iw; x += 4) { const a = (y + .5) / ih * Math.PI, w = Math.sin(a) * Math.cos(a); sum += Math.min(60, THREE.DataUtils.fromHalfFloat(d[(y * iw + x) * 4 + 1])) * w; n += w; } /* light that falls from above */ scene.environment = t; scene.environmentIntensity = clamp(.62 / Math.max(.02, sum / n), .12, 4); }));
+  sun.intensity = o.light ?? 2.7; if (o.table) { const w = o.table === true ? 16 : o.table; box(w, .16, 4.4, M.wood(2.2), 0, -.08, 0, scene, .04); box(w - .3, .5, 4.1, M.wood(2.2, '#8d6340'), 0, -.36, 0, scene, .02); return; }
+  if (top) { const R = o.size ?? 7, k = put(new THREE.CircleGeometry(R, 128), top, 0, o.y ?? 0, 0); k.rotation.x = -Math.PI / 2; k.castShadow = false; const c = document.createElement('canvas'); c.width = c.height = 512; const g = c.getContext('2d'), q = g.createRadialGradient(256, 256, 130, 256, 256, 254); q.addColorStop(0, '#fff'); q.addColorStop(1, '#000'); g.fillStyle = q; g.fillRect(0, 0, 512, 512); const uv = k.geometry.attributes.uv, u1 = new Float32Array(uv.count * 2), p = k.geometry.attributes.position; for (let i = 0; i < uv.count; i++) { u1[i * 2] = p.getX(i) / R / 2 + .5; u1[i * 2 + 1] = p.getY(i) / R / 2 + .5; uv.setXY(i, p.getX(i) / (top.userData.size ?? 2), p.getY(i) / (top.userData.size ?? 2)); } k.geometry.setAttribute('uv1', new THREE.BufferAttribute(u1, 2)); const al = new THREE.CanvasTexture(c); al.channel = 1; top.alphaMap = al; top.transparent = true; top.depthWrite = true; k.renderOrder = -1; return k; } };
+
+/* camera: cam(t, [{at, x, y, z, dist, yaw, pitch, dur}]) : eased moves, never a cut. shake 0..1 */
+/* auto framing: a key with on: [parts] centres those parts and picks the distance. fill = how much of the width they take (.92 normal, 1.1 close, .8 airy). Hidden parts are ignored */
+let shake = 0; const bb = new THREE.Box3(), b1 = new THREE.Box3(), bc = new THREE.Vector3(), bs = new THREE.Vector3();
+const fit = (n) => { bb.makeEmpty(); for (const o of [n.on].flat()) if (o.visible) { o.updateWorldMatrix(true, true); o.traverseVisible((m) => { if (m.isMesh && !m.isInstancedMesh) { m.geometry.boundingBox ?? m.geometry.computeBoundingBox(); bb.union(b1.copy(m.geometry.boundingBox).applyMatrix4(m.matrixWorld)); } }); } if (bb.isEmpty()) return n; bb.getCenter(bc); bb.getSize(bs); const a = n.yaw * Math.PI / 180, w = Math.abs(Math.cos(a)) * bs.x + Math.abs(Math.sin(a)) * bs.z, d = Math.abs(Math.sin(a)) * bs.x + Math.abs(Math.cos(a)) * bs.z, f = n.fill ?? .92; return {...n, x: bc.x, y: bc.y, z: bc.z, dist: Math.max(w / 2 / (.1402 * f), bs.y / 2 / (.2493 * Math.min(.76, f))) + d * .28}; };
+const cam = (t, keys) => { let c = null; for (const k of keys) { let n = {x: 0, y: 1, z: 0, dist: 10, yaw: 0, pitch: 12, ...k}; if (n.on) n = fit(n); if (!c) { c = {...n}; continue; } const p = ease(seg(t, n.at, n.at + (n.dur ?? 1.1))); for (const q of ['x', 'y', 'z', 'dist', 'yaw', 'pitch']) c[q] = lerp(c[q], n[q], p); }
+  const yaw = (c.yaw + Math.sin(t * .5) * 1.3) * Math.PI / 180, pit = (c.pitch + Math.cos(t * .4) * .5) * Math.PI / 180, d = c.dist * (1 - .012 * Math.sin(t * .35)), s = shake * .05;
+  camera.position.set(c.x + Math.sin(yaw) * Math.cos(pit) * d + wob(t, 9) * s, c.y + Math.sin(pit) * d + wob(t, 11, 2) * s, c.z + Math.cos(yaw) * Math.cos(pit) * d); camera.lookAt(c.x + wob(t, 8, 4) * s, c.y, c.z); sky.position.copy(camera.position); sky.material.uniforms.yaw.value = yaw;
+  sun.target.position.set(c.x, c.y, c.z); sun.position.set(c.x + 7, c.y + 13, c.z + 10); rim.position.set(c.x - 9, c.y + 6, c.z - 8); waves.offset.set(t * .05, t * .08); const e = clamp(c.dist * .5, 2, 16), q = sun.shadow.camera; q.left = q.bottom = -e; q.right = q.top = e; q.near = .5; q.far = 60; q.updateProjectionMatrix(); };
+
+
+/* ═══ people, furniture and underground rooms. 1 unit = 1 metre ═══ */
+const D2R = Math.PI / 180, gltf = new GLTFLoader();
+/** real scanned furniture and tools (Poly Haven, CC0). const s = model('sofa_02', x, y, z, parent, {turn: 90, size: 1}). It stands on y. hang: true = y is its top (lamps). Names: see the list in SKILL.md */
+const M4 = 'painted_wooden_nightstand Rockingchair_01 ClassicNightstand_01 ArmChair_01 Television_01 cardboard_box_01 Chandelier_02 Sofa_01 sofa_02 Ottoman_01 round_wooden_table_02 GothicBed_01 drawer_cabinet wooden_table_02 wooden_bookshelf_worn painted_wooden_cabinet metal_toolbox propane_tank wooden_ladder shrub_02 ceiling_fan painted_wooden_bench stone_fire_pit wooden_axe_03 large_castle_door rusted_spade_01 wall_clock vintage_electric_kettle throw_pillows_01 cement_bag rubber_duck_toy garden_gnome steel_frame_shelves_03 Lantern_01 industrial_wall_lamp wooden_picnic_table boombox hanging_industrial_lamp vintage_oil_lamp exterior_aircon_unit', ph = {}, model = (name, x = 0, y = 0, z = 0, parent = scene, o = {}) => { const g = group(x, y, z, parent), h = group(0, 0, 0, g); h.rotation.y = (o.turn ?? 0) * D2R; h.scale.setScalar(o.size ?? 1);
+  later((ph[name] ??= (() => { const m = new THREE.LoadingManager(), b = PH + 'Models/'; m.setURLModifier((u) => { const f = u.split('/').pop(); return /\.bin$/.test(f) ? `${b}gltf/${(' ' + M4 + ' ').includes(` ${name} `) ? 4 : 8}k/${name}/${f}` : /\.jpg$/.test(f) ? `${b}jpg/1k/${name}/${f}` : u; }); return new GLTFLoader(m).loadAsync(`${b}gltf/1k/${name}/${name}_1k.gltf`); })()).then((q) => { const c = q.scene.clone(true); c.updateMatrixWorld(true); const bx = new THREE.Box3().setFromObject(c), m = bx.getCenter(new THREE.Vector3()); c.position.x -= m.x; c.position.z -= m.z; c.position.y -= o.hang ? bx.max.y : bx.min.y; c.traverse((k) => { if (k.isMesh) { k.material = k.material.clone(); k.castShadow = !k.material.transparent; k.receiveShadow = true; } }); h.add(c); g.size = bx.getSize(new THREE.Vector3()); }).catch((e) => { console.warn('model missing: ' + name); throw e; })); return g; };
+/** a rough lump of earth or stone */
+const lump = (r, mat = M.soil(1), x = 0, y = 0, z = 0, parent = scene, seed = 1) => { const k = new THREE.IcosahedronGeometry(r, 3), p = k.attributes.position, v = new THREE.Vector3(); for (let i = 0; i < p.count; i++) { v.fromBufferAttribute(p, i); const u = v.clone().divideScalar(r), q = 1 + .22 * Math.sin(u.x * 3.1 + seed) * Math.cos(u.y * 3.7 + seed * 2) + .13 * Math.sin(u.z * 7 + seed * 3 + u.x * 5) + .07 * Math.sin(u.y * 13 + u.z * 11 + seed); p.setXYZ(i, v.x * q, v.y * q * .85, v.z * q); } k.computeVertexNormals(); return put(k, mat, x, y, z, parent); };
+/** a thing pops up at second `at`: grows and settles. Hidden before */
+const pop = (o, t, at, dur = .5) => { const p = seg(t, at, at + dur), b = o.big ??= o.scale.x; o.visible = t >= at; o.scale.setScalar(b * Math.max(.001, back(p))); return p; };
+
+/** a real person. const hero = person('builder'); names: builder, woodsman, explorer. Then in update: hero.act(t, [keys]).
+ *  A key: {at: second, x, y, z, do: 'idle', face: 0}. The person walks (or climbs, if the way goes up or down) to x y z, starting at `at`, then does `do` and looks to `face` (degrees, 0 = to the camera, 90 = right, -90 = left).
+ *  do: idle look walk work wave cheer clap sit crouch dig point carry sleep. dur = seconds for the way (else normal walking speed) */
+const v1 = new THREE.Vector3(), v2 = new THREE.Vector3(), v3 = new THREE.Vector3(), v4 = new THREE.Vector3(), q1 = new THREE.Quaternion(), q2 = new THREE.Quaternion();
+const wpos = (o, v) => { o.updateWorldMatrix(true, false); return v.setFromMatrixPosition(o.matrixWorld); };
+const swing = (b, from, to) => { q1.setFromUnitVectors(from.normalize(), to.normalize()); b.getWorldQuaternion(q2).premultiply(q1); b.parent.getWorldQuaternion(q1).invert(); b.quaternion.copy(q1.multiply(q2)); };
+/* two-bone reach: hand or foot to a point, elbow or knee towards pole */
+const reach = (a, b, c, to, pole, k = 1) => { if (k <= 0) return; const s0 = a.quaternion.clone(), s1 = b.quaternion.clone(), A = wpos(a, new THREE.Vector3()), B = wpos(b, v1).clone(), C = wpos(c, v2).clone(), l1 = A.distanceTo(B), l2 = B.distanceTo(C), d = to.clone().sub(A), L = clamp(d.length(), Math.abs(l1 - l2) + .01, (l1 + l2) * .995); d.normalize(); const n = pole.clone().addScaledVector(d, -pole.dot(d)).normalize(), x = (l1 * l1 - l2 * l2 + L * L) / (2 * L), h = Math.sqrt(Math.max(0, l1 * l1 - x * x)), E = A.clone().addScaledVector(d, x).addScaledVector(n, h);
+  swing(a, B.sub(A), E.clone().sub(A)); const B2 = wpos(b, new THREE.Vector3()), C2 = wpos(c, new THREE.Vector3()); swing(b, C2.sub(B2), A.clone().addScaledVector(d, L).sub(B2)); if (k < 1) { a.quaternion.slerpQuaternions(s0, a.quaternion.clone(), k); b.quaternion.slerpQuaternions(s1, b.quaternion.clone(), k); } };
+/* the people come from the file 3d-people.json: added once with the button, then this browser remembers it */
+const CAST = {data: window.PEOPLE ?? null, wait: []}, store = (mode, fn) => new Promise((ok, no) => { const r = indexedDB.open('dig-shorts', 1); r.onupgradeneeded = () => r.result.createObjectStore('files'); r.onerror = () => no(r.error); r.onsuccess = () => { const x = r.result.transaction('files', mode), q = fn(x.objectStore('files')); x.oncomplete = () => { r.result.close(); ok(q.result); }; x.onabort = x.onerror = () => no(x.error); }; });
+const remembered = CAST.data ? Promise.resolve() : (async () => { try { CAST.data = (await store('readonly', (s) => s.get('people'))) ?? null; } catch { /* this page may not store anything */ } })();
+const person = (name = 'builder', o = {}) => { const g = group(0, 0, 0, o.parent ?? scene), h = group(0, 0, 0, g), size = o.size ?? 1; let mix = null, A = {}, B = {}, rest = {}; g.hands = [new THREE.Vector3(), new THREE.Vector3()];
+  const cast = () => gltf.parseAsync(Uint8Array.from(atob(CAST.data[name] ?? CAST.data.builder), (c) => c.charCodeAt(0)).buffer, '').then((q) => { const c = q.scene; c.scale.setScalar(.01 * size); h.add(c); c.traverse((k) => { if (k.isMesh) { k.castShadow = k.receiveShadow = true; k.frustumCulled = false; k.material.roughness = .72; } if (k.isBone) B[k.name.replace(/^Bip01_?/, '')] = k; }); mix = new THREE.AnimationMixer(c); for (const a of q.animations) { const k = mix.clipAction(a); k.play(); k.setEffectiveWeight(0); A[a.name] = k; } g.updateMatrixWorld(true); for (const f of ['L_Foot', 'R_Foot', 'L_Toe0', 'R_Toe0']) rest[f] = wpos(B[f], v1).y - g.getWorldPosition(v2).y; }); CAST.used = true; later(remembered.then(() => CAST.data ? cast() : void CAST.wait.push(cast)));
+  const spade = group(0, 0, 0, g); spade.visible = false; if (o.tool !== false) model(o.tool ?? 'rusted_spade_01', 0, 0, 0, spade); g.spade = spade;
+  const L = (x, y, z) => h.localToWorld(new THREE.Vector3(x, y, z)), dir = (x, y, z) => L(x, y, z).sub(L(0, 0, 0)).normalize();
+  const both = (l, r, k = 1) => { reach(B.L_UpperArm, B.L_Forearm, B.L_Hand, l, dir(.7, -.8, -.5), k); reach(B.R_UpperArm, B.R_Forearm, B.R_Hand, r, dir(-.7, -.8, -.5), k); };
+  const extra = { // moves made here, on top of a recorded pose. t = clock, k = strength
+    dig: (t, k) => { const c = (t * .62) % 1, down = ease(seg(c, 0, .28)) * (1 - ease(seg(c, .36, .62))), lift = ease(seg(c, .4, .66)) * (1 - ease(seg(c, .8, 1))); const lean = (b, w) => { const ax = dir(1, 0, 0); b.getWorldQuaternion(q2).premultiply(q1.setFromAxisAngle(ax, w * k)); b.parent.getWorldQuaternion(q1).invert(); b.quaternion.copy(q1.multiply(q2)); b.updateMatrixWorld(true); }; lean(B.Spine1, .24 + .14 * down); lean(B.Spine2, .16 + .08 * down); lean(B.Neck, -.12); const feet = ['L', 'R'].map((s) => wpos(B[s + '_Foot'], new THREE.Vector3())); h.position.y -= (.04 + .08 * down) * k; h.updateMatrixWorld(true); ['L', 'R'].forEach((s, i) => reach(B[s + '_Thigh'], B[s + '_Calf'], B[s + '_Foot'], feet[i], dir(0, 0, 1), k)); const tip = v3.set(lerp(.05, .55, lift) * 1, lerp(.16, -.02, down) + lift * .62, .82 - lift * .1), top = v4.set(-.18 - lift * .12, 1.12 - down * .2 - lift * .05, .3); spade.visible = k > .5; const u = top.clone().sub(tip).normalize(), sc = 1; spade.position.copy(tip).applyMatrix4(h.matrix); spade.quaternion.copy(h.quaternion).multiply(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), u)); const at = (d) => L(tip.x + u.x * d, tip.y + u.y * d, tip.z + u.z * d); both(at(.55 * sc), at(.98 * sc), k); },
+    /* hands and feet stay on a rung (rungs every .3) while the body goes past, then move two rungs on. The knees go out to the sides, never through the ladder */
+    climb: (t, k, up) => { const on = (off) => { const c = (up + off) / .6, n = Math.floor(c); return .6 * (n + ease(seg(c - n, .5, 1))) - off - up; }, a = on(0), b = on(.3); both(L(.17, 1.5 + a, .36), L(-.17, 1.5 + b, .36), k); reach(B.L_Thigh, B.L_Calf, B.L_Foot, L(.13, .4 + b, .27), dir(1, .15, .35), k); reach(B.R_Thigh, B.R_Calf, B.R_Foot, L(-.13, .4 + a, .27), dir(-1, .15, .35), k); },
+    hold: (t, k) => extra.climb(t, k, g.position.y),
+    carry: (t, k) => both(L(.2, 1.08, .42), L(-.2, 1.08, .42), k),
+    point: (t, k, _, key) => { const to = key.to ? new THREE.Vector3(...key.to) : L(-.6, 1.5, 1); reach(B.R_UpperArm, B.R_Forearm, B.R_Hand, to, dir(-.5, -1, 0), k); }};
+  const base = {dig: 'idle', climb: 'idle', hold: 'idle', carry: 'idle', point: 'look', sleep: 'idle'};
+  g.act = (t, keys) => { const K = [...keys].sort((a, b) => a.at - b.at); let p = {x: 0, y: 0, z: 0, face: 0, do: 'idle', ...K[0]}, face = p.face, cur = p.do, was = p.do, sw = -9, mv = null, key = K[0], far = 0;
+    for (let i = 1; i < K.length && t >= K[i].at; i++) { const k = K[i], n = {...p, face: p.face, do: 'idle', ...k}, dx = n.x - p.x, dy = n.y - p.y, dz = n.z - p.z, flat = Math.hypot(dx, dz), len = Math.hypot(flat, dy), climb = Math.abs(dy) > flat, dur = len < .03 ? 0 : k.dur ?? Math.max(.5, len / (climb ? 1.5 : 1.7)), e = k.at + dur, q = dur ? seg(t, k.at, e) : 1, s = q * q * (3 - 2 * q), way = climb ? k.climbFace ?? 180 : Math.atan2(dx, dz) / D2R;
+      const turn = (a, b, w) => a + ((((b - a) % 360) + 540) % 360 - 180) * w; if (q < 1) { mv = {climb, s: s * len, up: p.y + dy * s, k: Math.min(climb && p.do === 'hold' ? 1 : seg(t, k.at, k.at + .25), climb && n.do === 'hold' ? 1 : 1 - seg(t, e - .25, e))}; face = turn(p.face, way, ease(seg(t, k.at, k.at + .35))); p = {...p, x: p.x + dx * s, y: p.y + dy * s, z: p.z + dz * s}; cur = p.do; key = k; break; } face = turn(dur ? way : p.face, n.face, ease(seg(t, e, e + .4))); was = climb && dur && n.do === 'hold' ? 'hold' : p.do; cur = n.do; sw = e; key = k; p = {...n, face: n.face}; }
+    g.position.set(p.x, p.y, p.z); h.position.set(0, 0, 0); h.rotation.set(0, face * D2R, 0); g.now = cur; spade.visible = false; if (!mix) return;
+    const w = {}, add = (n, k) => { n = A[n] ? n : base[n] ?? 'idle'; w[n] = (w[n] ?? 0) + k; }, bl = ease(seg(t, sw, sw + .3)), m = mv ? mv.k : 0; add(mv?.climb ? 'idle' : 'walk', m); add(was, (1 - m) * (1 - bl)); add(cur, (1 - m) * bl); for (const n in A) { const a = A[n], d = a.getClip().duration; a.enabled = true; a.setEffectiveWeight(w[n] ?? 0); a.time = n === 'walk' ? ((mv?.s ?? 0) / 1.32) % d : (() => { const c = (t * .9) % (2 * d); return c > d ? 2 * d - c : c; })(); } mix.update(0);
+    if (cur === 'sleep' && !mv) { h.rotation.set(-Math.PI / 2, 0, face * D2R, 'YXZ'); h.rotation.order = 'YXZ'; h.rotation.set(-Math.PI / 2, face * D2R, 0); h.position.y = .13 * size; h.updateMatrixWorld(true); return; } h.rotation.order = 'XYZ'; g.updateMatrixWorld(true);
+    const y0 = g.getWorldPosition(v2).y; if (!mv?.climb) { let low = 9; for (const f in rest) low = Math.min(low, wpos(B[f], v1).y - y0 - rest[f]); h.position.y -= low; h.updateMatrixWorld(true); }
+    if (mv?.climb) extra.climb(t, m, mv.up); else { extra[was]?.(t, (1 - m) * (1 - bl), 0, key); extra[cur]?.(t, (1 - m) * (cur === was && sw > -9 && !mv ? 1 : bl), 0, key); }
+    g.updateMatrixWorld(true); wpos(B.L_Hand, g.hands[0]); wpos(B.R_Hand, g.hands[1]); if (g.load) { g.load.position.copy(g.hands[0]).add(g.hands[1]).multiplyScalar(.5); g.load.rotation.y = face * D2R; } };
+  return g; };
+
+/** the ground, cut open like a cake, with rooms inside. const home = burrow({rooms: {shaft: [x, y, w, h], living: [...]}}): x = left side, y = floor (negative = under the ground), w, h = inside size. Rooms that touch are open to each other. The surface is y = 0, the cut faces the camera at z = depth / 2.
+ *  Then home.living is a room: .dig(0..1) takes the earth out from the top down, .line({wall, floor}) gives it walls and a floor (once, outside update), .build(0..1) lets them grow, .lamp(0..1) is its light, .water(height) floods it, .at = its group: x = 0 is the middle, y = 0 the floor */
+const deep = (m) => { m.onBeforeCompile = (s) => { s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vDeep; varying float vUp;').replace('#include <begin_vertex>', '#include <begin_vertex>\nvDeep = position; vUp = normal.y;'); s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vDeep; varying float vUp; float dh(vec2 p){ return fract(sin(dot(p, vec2(41.3, 289.1))) * 43758.5); }').replace('#include <color_fragment>', '#include <color_fragment>\nfloat dy = vDeep.y + sin(vDeep.x * .9) * .16 + sin(vDeep.x * 2.3 + 1.) * .07; vec3 dc = mix(vec3(.5, .42, .36), vec3(1.05, .98, .9), smoothstep(-.35, -.75, dy)); dc = mix(dc, vec3(1.22, .92, .7), smoothstep(-2.7, -2.95, dy)); dc = mix(dc, vec3(.92, .9, .92), smoothstep(-5.9, -6.2, dy)); dc = mix(dc, vec3(.66, .68, .74), smoothstep(-8.6, -9., dy)); vec2 pc = vDeep.xy * 2.2, pi = floor(pc); float pr = dh(pi); vec2 pf = fract(pc) - .5 - (vec2(dh(pi + 3.), dh(pi + 7.)) - .5) * .5; float ps = smoothstep(.17, .13, length(pf * vec2(1., 1.5)) / (.5 + pr)) * step(.8, pr); dc *= 1. - .55 * step(.5, vUp) * step(vDeep.y, -.3); diffuseColor.rgb *= mix(dc, vec3(1.7, 1.65, 1.6) * dc.b, ps * .55);'); }; m.customProgramCacheKey = () => 'deep'; return m; };
+/* daylight does not reach a floor under the ground */
+const shade = (m, k = .4) => { const o = m.onBeforeCompile; m.onBeforeCompile = (s, r) => { o?.call(m, s, r); s.fragmentShader = s.fragmentShader.replace('#include <map_fragment>', `#include <map_fragment>\ndiffuseColor.rgb *= ${k.toFixed(2)};`); }; m.customProgramCacheKey = () => 'shade' + k; return m; };
+const burrow = ({rooms = {}, w = 22, h = 24, d = 3, top = M.grass(2.2), back = 9} = {}) => { const g = group(), earth = deep(M.soil(2.4, '#8a6244')), R = Object.entries(rooms), F = d / 2, S = earth.userData.size; g.d = d; g.front = F;
+  const block = (x0, x1, y0, y1, z0, z1, mat = earth) => { const k = new THREE.BoxGeometry(x1 - x0, y1 - y0, z1 - z0); k.translate((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2); return put(k, mat, 0, 0, 0, g); };
+  const cutsY = [...new Set([-h, 0, ...R.flatMap(([, r]) => [r[1], Math.min(0, r[1] + r[3])])])].sort((a, b) => a - b); for (let i = 0; i + 1 < cutsY.length; i++) { const y0 = cutsY[i], y1 = cutsY[i + 1], m = (y0 + y1) / 2, open = R.filter(([, r]) => m > r[1] && m < r[1] + r[3]).map(([, r]) => [r[0], r[0] + r[2]]).sort((a, b) => a[0] - b[0]); let x = -w / 2; for (const [a, b] of open) { if (a > x + .001) block(x, a, y0, y1, -F, F); x = Math.max(x, b); } if (x < w / 2) block(x, w / 2, y0, y1, -F, F); }
+  block(-w / 2, w / 2, -h, -.001, -F - .4, -F); let gx = -w / 2; const gaps = R.filter(([, r]) => r[1] + r[3] >= -.01).map(([, r]) => [r[0], r[0] + r[2]]).sort((a, b) => a[0] - b[0]); for (const [a, b] of [...gaps, [w / 2, w / 2]]) { if (a > gx) box(a - gx, .14, d + .06, top, (gx + a) / 2, .03, .03, g, .05); gx = b; } box(w, .14, back, top, 0, .03, -F - back / 2, g, .02);
+  const dust = steam(22, '#a5825c'); g.dusty = []; for (const [n, [x, y, rw, rh]] of R) { const r = g[n] = {}, a = group(x + rw / 2, y, 0, g), pm = earth.clone(); deep(pm); pm.userData = {size: S}; pm.color = earth.color; const y1 = Math.min(y + rh, .1), plug = block(x + .002, x + rw - .002, y + .002, y1, -F + .002, F - .01, pm), pp = plug.geometry.attributes.position, tops = [...Array(pp.count).keys()].filter((i) => pp.getY(i) > (y + y1) / 2); Object.assign(r, {at: a, x: x + rw / 2, y, w: rw, h: rh, d, left: x, right: x + rw}); let last = -1;
+    r.dig = (p) => { p = clamp(p); if (Math.abs(p - last) > 1e-4) { last = p; plug.visible = p < .995; const v = lerp(y1, y + .02, p); tops.forEach((i) => pp.setY(i, v)); pp.needsUpdate = true; realUV(plug.geometry, S); } r.level = lerp(y1, y, p); if (p > .01 && p < .99) g.dusty.push([r.x, r.level + .25, .5, rw]); };
+    r.line = ({wall = M.concrete(2.5, '#c9c4ba'), floor = M.planks(2), edge = M.concrete(2), ceil = wall, left = true, right = true, thick = .1} = {}) => { const s = r.shell = group(0, 0, 0, a), H = rh; if (floor) box(rw, .08, d - .04, y < -.5 ? shade(floor) : floor, 0, .04, 0, s, .01); if (y + rh < -.2 && ceil) box(rw, .1, d - .02, ceil, 0, H - .05, .02, s, .01); if (wall) box(rw, H, .08, wall, 0, H / 2, -F + .06, s, .005); if (left) box(thick, H, d + .03, edge, -rw / 2 + thick / 2, H / 2, .02, s, .01); if (right) box(thick, H, d + .03, edge, rw / 2 - thick / 2, H / 2, .02, s, .01); s.children.forEach((c) => { c.userData.tall = Math.abs(c.position.y - H / 2) < .01; }); return s; };
+    r.build = (p) => { if (r.shell) { const q = ease(p); r.shell.visible = p > .001; r.shell.children.forEach((c) => { const y = c.home ??= c.position.y, tall = c.userData.tall; if (tall) { c.scale.y = Math.max(.01, q); c.position.y = y * q; } else if (y < .1) c.position.y = y - .1 * (1 - q); else c.visible = q > .8; }); } }; const l = new THREE.PointLight('#ffd6a0', 0, Math.max(rw, rh) * 2, 1.6); l.position.set(0, rh * .72, .35); a.add(l); r.lamp = (k, c) => { l.intensity = k * 9; if (c) l.color.set(c); };
+    let wt = null; r.water = (hgt, t = 0) => { if (!wt) { wt = put(new THREE.BoxGeometry(rw - .02, 1, d - .06), M.water('#3f8fae', .72), 0, 0, 0, a); wt.castShadow = false; } wt.visible = hgt > .01; wt.scale.y = Math.max(.001, hgt); wt.position.y = hgt / 2 + .03; }; }
+  g.tick = (t) => { const q = g.dusty; g.dusty = []; const s = q[Math.floor(t * 3) % Math.max(1, q.length)]; dust.at(t, s ? s.slice(0, 3) : [0, 0, 0], s ? .55 : 0, {up: .7, spread: s ? s[3] * .7 : 1, size: .7}); }; return g; };
+/** ladder from y = 0 up, against z. spiral stairs round a pole. tank with a level: tk.level(0..1). hatch: h.open(0..1). solar panel on legs */
+const ladder = (h, x, y, z, parent, mat = M.steel('#d9a520')) => { const g = group(x, y, z, parent); [-.22, .22].forEach((s) => cyl(.028, h, mat, s, h / 2, 0, g)); for (let i = 0; i * .3 < h - .1; i++) cyl(.018, .44, mat, 0, .2 + i * .3, 0, g, 'x'); return g; };
+const spiral = (h, r, x, y, z, parent, mat = M.steel('#3b3d40'), step = M.wood(1.2)) => { const g = group(x, y, z, parent), n = Math.round(h / .2), pts = []; cyl(.06, h + .9, mat, 0, (h + .9) / 2, 0, g); for (let i = 0; i < n; i++) { const a = i * .42, s = group(0, (i + 1) * h / n, 0, g); s.rotation.y = -a; sheet([[.05, -.07], [r, -.17], [r, .17], [.05, .07]], .05, step, 0, 0, 0, s).rotation.x = Math.PI / 2; cyl(.012, .9, mat, r - .04, .45, 0, s); pts.push([Math.cos(a) * (r - .04), (i + 1) * h / n + .9, Math.sin(a) * (r - .04)]); } pipe(pts, .022, mat, g); return g; };
+const tank = (r, h, x, y, z, parent, c = '#2f6f9f') => { const g = group(x, y, z, parent); turned([[0, 0], [r, 0], [r, h], [r * .92, h + .05]], M.paint(c), 0, 0, 0, g, {wall: .03, cut: 1.7}); const w = turned([[0, 0], [r * .93, 0], [r * .93, 1], [0, 1]], M.water('#4aa6d0', .8), 0, .04, 0, g); for (const q of [.2, .8]) ring(r + .005, .018, M.steel(), 0, h * q, 0, g).rotation.x = Math.PI / 2; g.level = (k) => { w.visible = k > .01; w.scale.y = Math.max(.01, k * (h - .08)); }; g.level(.8); return g; };
+const hatch = (w, x, y, z, parent, mat = M.plate(1, '#8f979c')) => { const g = group(x, y, z, parent), l = group(-w / 2, .1, 0, g); [[0, -w / 2], [0, w / 2]].forEach(([a, b]) => box(w + .12, .12, .08, mat, a, .04, b, g)); [-w / 2, w / 2].forEach((a) => box(.08, .12, w + .1, mat, a, .04, 0, g)); box(w, .07, w, mat, w / 2, 0, 0, l); ring(.13, .02, M.chrome(), w / 2, .07, 0, l).rotation.x = Math.PI / 2; g.open = (p) => { l.rotation.z = ease(p) * 1.75; }; return g; };
+const solar = (x, y, z, parent, w = 1.6, h = 1) => { const g = group(x, y, z, parent), p = group(0, .75, 0, g); box(w, .05, h, M.alu(), 0, 0, 0, p); box(w - .06, .02, h - .06, M.paint('#12254d', .15), 0, .025, 0, p); for (let i = 1; i < 6; i++) box(.012, .006, h - .06, M.alu(), -w / 2 + i * w / 6, .037, 0, p, .001); for (let i = 1; i < 4; i++) box(w - .06, .006, .012, M.alu(), 0, .037, -h / 2 + i * h / 4, p, .001); p.rotation.x = .55; [[-w * .4, .32], [w * .4, .32], [-w * .4, -.32], [w * .4, -.32]].forEach(([a, b]) => cyl(.025, .75 - b * .55, M.steel(), a, (.75 - b * .55) / 2, b, g)); return g; };
+/** dark(0..1): the light goes out: 0 = day, 1 = night. Rooms keep their own lamps */
+const dark = (k) => { const b = dark.b ??= {s: sun.intensity, e: scene.environmentIntensity, g: sky.material.uniforms.gain.value, h: soft.intensity, r: rim.intensity}; sun.intensity = b.s * (1 - .9 * k); scene.environmentIntensity = b.e * (1 - .88 * k); sky.material.uniforms.gain.value = b.g * (1 - .86 * k); soft.intensity = b.h * (1 - .85 * k); rim.intensity = b.r * (1 - .5 * k); };
+
+/* ═══ the Short itself ═══ */
+const LINES = [
+  'This useless old bathtub is hiding a *deep* thermal *cellar* nobody can find.',
+  'But soft clay *caves* in the moment you dig beneath the *drain.*',
+  'So you build *brick* *arches* that lock the walls tight.',
+  'But *groundwater* still creeps through the *cold* floor.',
+  'So you lay a *sealed* barrier and switch on a *dehumidifier.*',
+  'But trapped *smoke* chokes the air once the big *steel* drum heats up.',
+  'So you run an *insulated* *flue* straight to the surface.',
+  'Then you add *copper* lamps, a tasting bar, and a cozy *lounge.*',
+  "Congratulations, you've built a *secret* coffee *roastery.*",
+];
+const SECONDS = 45.24, A = -4.4, RW = 3.3, LW = 3.45, SW = 1.3;
+place('garden', {top: false});
+const home = burrow({
+  rooms: {
+    shaft: [-SW / 2, A, SW, -A],
+    roast: [-SW / 2 - RW, A, RW, 2.7],
+    lounge: [SW / 2, A, LW, 2.7],
+  }
+});
+const F = home.front; // z = +1.5 (the cutaway face)
+const brickMat = () => M.brick(1.4, '#9a4c38');
+const clayMat = () => M.soil(1.4, '#9a6845');
+const steelDark = () => M.iron('#43474c');
+const copperMat = () => M.copper();
+const brassMat = () => M.brass();
+const darkWood = () => M.wood(1.4, '#6e472c');
+
+// ── GARDEN ABOVE ──
+model('shrub_02', -4.8, .1, -3.5);
+model('shrub_02', 5.2, .1, -3.8, scene, {turn: 95});
+model('tree_stump_01', -3.4, .06, -1.5, scene, {size: .72});
+model('watering_can_metal_01', 2.4, .1, -.4, scene, {turn: 35, size: 1.25});
+model('planter_box_02', 3.2, .1, -2.5);
+model('wooden_bucket_01', -1.85, .1, -1.2, scene, {size: 1.1});
+for (let i = 0; i < 11; i++) {
+  box(.12, 1.2, .05, M.planks(1, '#9d8265'), -5.5 + i * 1.1, .65, -5.4);
+  box(1.1, .1, .04, M.planks(1, '#9d8265'), -4.95 + i * 1.1, .45, -5.45);
+  box(1.1, .1, .04, M.planks(1, '#9d8265'), -4.95 + i * 1.1, .95, -5.45);
+}
+
+// ── DEAD OLD CLAWFOOT BATHTUB (cut away in front to reveal drain shaft) ──
+const tub = group(0, .08, .22);
+const enamel = M.ceramic('#d9d4c8'), rustTub = M.rust(1.1, '#7c533b');
+// Back & side tub shell (open towards front cutaway)
+box(1.95, .64, .12, enamel, 0, .44, -.48, tub, .04);
+box(.12, .64, .92, enamel, -.92, .44, -.04, tub, .04);
+box(.12, .64, .92, enamel, .92, .44, -.04, tub, .04);
+// Rounded rolled lip rim along back and sides
+box(2.08, .1, .2, enamel, 0, .78, -.48, tub, .05);
+box(.2, .1, 1.0, enamel, -.92, .78, -.04, tub, .05);
+box(.2, .1, 1.0, enamel, .92, .78, -.04, tub, .05);
+// Chipped rust stains & cracked porcelain patches
+box(.36, .18, .14, rustTub, -.52, .22, -.46, tub, .02);
+box(.26, .12, .14, rustTub, .64, .56, -.46, tub, .02);
+// Tub bottom split around the central drain hole
+box(.55, .1, .86, enamel, -.62, .14, -.06, tub, .02);
+box(.55, .1, .86, enamel, .62, .14, -.06, tub, .02);
+// Drain ring directly over the shaft
+ring(.11, .026, brassMat(), 0, .16, -.05, tub).rotation.x = Math.PI / 2;
+cyl(.085, .28, M.iron('#3a3e42'), 0, .02, -.05, tub);
+// Clawfeet
+[[-.82, -.38], [.82, -.38], [-.82, .32], [.82, .32]].forEach(([fx, fz]) => {
+  cyl(.05, .14, M.iron('#4d4b48'), fx, .07, fz, tub);
+  ball(.055, M.iron('#4d4b48'), fx, .04, fz, tub);
+});
+// Old brass gooseneck faucet
+pipe([[.92, .62, -.08], [1.02, .85, -.08], [.94, .98, -.08], [.78, .92, -.08]], .03, rustTub, tub);
+box(.08, .08, .08, brassMat(), .86, .82, -.22, tub, .01);
+
+// Access shaft ladder (runs behind woodsman)
+const LZ = -.58;
+const climbLadder = ladder(-A + .65, 0, A, LZ, scene, M.wood(1, '#a97e4c'));
+
+// ── UNDERGROUND ROOMS & LINING ──
+home.shaft.line({wall: M.brick(1.6, '#7c4333'), floor: M.concrete(2, '#6d6963'), ceil: false, left: false, right: false});
+home.roast.line({wall: brickMat(), floor: M.concrete(2.2, '#858078'), ceil: brickMat(), right: false});
+home.lounge.line({wall: brickMat(), floor: M.parquet(2, '#8d623f'), ceil: brickMat(), left: false});
+
+// Brick arches built to lock soft clay walls tight (Sentence 2 -> Sentence 3)
+const makeArch = (span, hgt, depth, x, y, z, parent) => {
+  const g = group(x, y, z, parent);
+  const segs = 11, r = span / 2;
+  // Two vertical brick piers
+  [-1, 1].forEach((s) => box(.24, hgt - r * .55, depth, brickMat(), s * (r - .12), (hgt - r * .55) / 2, 0, g, .02));
+  // Vaulted voussoir arch stones
+  for (let i = 0; i < segs; i++) {
+    const ang = Math.PI * (i + .5) / segs;
+    const vx = Math.cos(ang) * (r - .13);
+    const vy = (hgt - r * .55) + Math.sin(ang) * (r * .52);
+    const stone = box(.34, .22, depth + .04, i % 2 ? brickMat() : M.brick(1.4, '#b56145'), vx, vy, 0, g, .02);
+    stone.rotation.z = ang - Math.PI / 2;
+  }
+  return g;
+};
+const arches = [
+  makeArch(RW - .1, 2.58, .34, home.roast.x, A + .08, -F + .22, scene),
+  makeArch(RW - .1, 2.58, .34, home.roast.x, A + .08, .55, scene),
+  makeArch(LW - .1, 2.58, .34, home.lounge.x, A + .08, -F + .22, scene),
+  makeArch(LW - .1, 2.58, .34, home.lounge.x, A + .08, .55, scene),
+  makeArch(SW + .1, 2.58, .34, 0, A + .08, -F + .22, scene),
+];
+
+// Soft clay cave-in clods (Sentence 2)
+const clods = Array.from({length: 36}, (_, i) => {
+  const m = lump(.08 + (i * 7 % 5) * .038, clayMat(), 0, 0, 0, scene, i + 3);
+  m.scale.set(1, .68 + (i % 3) * .16, .88);
+  return m;
+});
+
+// Sealed floor vapor barrier membrane + trim slab (Sentence 5)
+const barrier = group(0, A + .085, 0);
+box(RW + SW + LW - .08, .05, 2.86, M.rubber('#232629'), (home.lounge.right + home.roast.left) / 2, .025, 0, barrier, .01);
+box(RW + SW + LW - .12, .04, 2.82, M.concrete(2.2, '#b6b0a6'), (home.lounge.right + home.roast.left) / 2, .07, 0, barrier, .01);
+const barEdge = box(RW + SW + LW - .08, .03, .06, M.paint('#25a866', .45), (home.lounge.right + home.roast.left) / 2, .025, 1.44, barrier, .005);
+
+// Dehumidifier (Sentence 5)
+const dehum = group(-1.15, A + .13, -.52);
+box(.52, .74, .38, M.paint('#eceae4', .3), 0, .37, 0, dehum, .03);
+box(.42, .26, .04, M.plastic('#23262a'), 0, .5, .185, dehum, .01);
+for (let i = 0; i < 4; i++) box(.36, .02, .02, M.alu('#7a8086'), 0, .43 + i * .05, .21, dehum, .003);
+const dehumLed = box(.08, .035, .02, M.light('#46f28a', 2.4), .14, .68, .19, dehum, .004);
+pipe([[.24, .18, .05], [.42, .12, .12], [.52, .04, .18]], .018, M.rubber('#4a5056'), dehum);
+const dampPuddle = box(RW + SW + LW - .3, .02, 2.5, M.water('#357996', .55), (home.lounge.right + home.roast.left) / 2, A + .1, 0, scene, .01);
+
+// ── BIG STEEL DRUM COFFEE ROASTER (Sentence 6) ──
+const RX = home.roast.x - .35;
+const roaster = group(RX, A + .13, -.2);
+// Heavy pedestal base
+box(1.5, .72, .88, steelDark(), 0, .36, 0, roaster, .03);
+box(1.58, .06, .96, M.steel('#5b6168'), 0, .03, 0, roaster, .01);
+// Rotating horizontal steel roasting drum
+const drumPivot = group(-.22, 1.08, 0, roaster);
+cyl(.46, 1.15, M.steel('#8d9399'), 0, 0, 0, drumPivot, 'x');
+[-.54, 0, .54].forEach((bx) => ring(.475, .024, brassMat(), bx, 0, 0, drumPivot).rotation.y = Math.PI / 2);
+// Drum bolt details spinning with drum
+for (let i = 0; i < 6; i++) {
+  const a = i * Math.PI / 3;
+  box(.04, .05, .05, brassMat(), .58, Math.sin(a) * .32, Math.cos(a) * .32, drumPivot, .008);
+}
+// Front brass faceplate & sight glass
+cyl(.45, .06, brassMat(), .36, 1.08, 0, roaster, 'x');
+box(.14, .14, .14, M.light('#ff8c38', 1.8), .40, 1.08, .12, roaster, .02); // glowing bean peek window
+// Bean hopper funnel on top
+turned([[.08, 0], [.38, .48], [.4, .54]], copperMat(), -.22, 1.54, 0, roaster, {wall: .025});
+// Side cooling tray & stirrer
+const tray = group(.72, .54, .12, roaster);
+cyl(.46, .24, M.steel('#a8aeb3'), 0, .12, 0, tray);
+ring(.47, .02, copperMat(), 0, .24, 0, tray).rotation.x = Math.PI / 2;
+const beans = cyl(.41, .06, M.matte('#4a2d1b'), 0, .21, 0, tray);
+const stirrer = group(0, .25, 0, tray);
+box(.72, .03, .04, brassMat(), 0, 0, 0, stirrer, .005);
+box(.04, .03, .72, brassMat(), 0, 0, 0, stirrer, .005);
+// Burner glow inside drum base
+const burnerFlame = flame(28, '#ff6e1f');
+const roastSmoke = steam(44, '#5a5552');
+const cleanExhaust = steam(26, '#e8ecee');
+
+// ── INSULATED FLUE STRAIGHT TO SURFACE (Sentence 7) ──
+const FX = RX - .58;
+const flue = group();
+// Double-walled stainless steel insulated chimney rising from drum back to above garden
+cyl(.14, 4.95, M.steel('#c5cbd0'), FX, A + 3.9, F - .12, flue);
+for (let y = A + 2.0; y <= .95; y += .92) {
+  ring(.16, .025, brassMat(), FX, y, F - .12, flue).rotation.x = Math.PI / 2;
+}
+// Elbow connecting roaster exhaust to vertical flue
+pipe([[RX - .22, A + 1.52, -.2], [FX + .08, A + 1.65, .4], [FX, A + 1.85, F - .12]], .11, M.steel('#a2a8ad'), flue);
+// Conical steel rain cap above surface
+turned([[.28, 0], [.28, .05], [.04, .22], [0, .22]], M.iron('#4d5257'), FX, 1.38, F - .12, flue);
+cyl(.02, .22, M.steel(), FX - .16, 1.28, F - .12, flue);
+cyl(.02, .22, M.steel(), FX + .16, 1.28, F - .12, flue);
+
+// ── COPPER LAMPS, TASTING BAR & COZY LOUNGE (Sentence 8) ──
+const makeCopperLamp = (x, y, z) => {
+  const g = group(x, y, z);
+  cyl(.012, .52, M.iron('#2a2c2f'), 0, -.26, 0, g);
+  turned([[.05, .14], [.22, .06], [.26, 0]], copperMat(), 0, -.64, 0, g, {wall: .015});
+  ball(.065, M.light('#ffd991', 3.2), 0, -.62, 0, g);
+  return g;
+};
+const copperLamps = [
+  makeCopperLamp(home.roast.x + .25, A + 2.62, .1),
+  makeCopperLamp(0, A + 2.62, .2),
+  makeCopperLamp(home.lounge.x + .2, A + 2.62, .15),
+];
+
+// Tasting bar (left side of lounge)
+const bar = group(home.lounge.x - .88, A + .13, -.18);
+box(1.28, .92, .62, darkWood(), 0, .46, 0, bar, .02);
+box(1.4, .06, .76, M.marble(1.2, '#e6dfd4'), 0, .94, 0, bar, .02);
+cyl(.02, 1.22, brassMat(), 0, .22, .38, bar, 'x'); // brass footrail
+// Pour-over & kettle props on tasting bar
+model('vintage_electric_kettle', -.25, .97, .02, bar, {size: .95});
+model('brass_pot_01', .26, .97, -.05, bar, {size: .88});
+
+// Furniture & lounge props
+const LX = home.lounge.x;
+const putL = (n, x, y, z, o) => model(n, x, y + .13, z, scene, o);
+const loungeFurn = [
+  bar,
+  putL('sofa_02', LX + .75, A, -.68, {turn: 0, size: .95}),
+  putL('modern_coffee_table_01', LX + .75, A, .32, {size: .82}),
+  putL('painted_wooden_cabinet', LX - .85, A, -.98, {size: .85}),
+  putL('potted_plant_01', LX + 1.48, A, .55, {size: .8}),
+  putL('hanging_picture_frame_02', LX + .75, A + 1.55, -1.38),
+  putL('wooden_bookshelf_worn', home.roast.x + 1.05, A, -1.02, {size: .85}),
+  putL('Barrel_01', home.roast.x - 1.2, A, -.85, {size: .85}),
+  putL('Lantern_01', LX + .92, A + .36, .32, {size: .9}),
+];
+
+// Approved character: woodsman
+const hero = person('woodsman');
+
+// ── TIMELINE ──
+const update = (t, s, e) => {
+  if (t < 2) t += e[e.length - 1];
+  const at = (i, a) => lerp(s[i], e[i], a);
+  const L = (i, a, b) => ease(seg(t, at(i, a), at(i, b)));
+  const R = home;
+
+  // Digging underneath the bathtub drain
+  R.shaft.dig(ease(seg(t, 0.2, 2.2)));
+  const digMain = ease(seg(t, at(0, .55), at(1, .35)));
+  R.roast.dig(digMain);
+  R.lounge.dig(ease(seg(t, at(0, .65), at(1, .45))));
+
+  // Brick walls & arches locking the soft clay tight (Sentence 3)
+  const buildWall = L(2, .08, .75);
+  R.shaft.build(Math.max(ease(seg(t, 1.5, 3.0)), buildWall));
+  R.roast.build(buildWall);
+  R.lounge.build(buildWall);
+  arches.forEach((ar, i) => arrive(ar, t, at(2, .05) + i * .1, [0, -.9, 0], .55));
+  R.tick(t);
+
+  // Soft clay cave-in (Sentence 2)
+  const cv0 = at(1, .16), fall = t > cv0 && t < s[2] + 1.1;
+  clods.forEach((m, i) => {
+    const a = cv0 + (i % 12) * .09, q = Math.max(0, t - a);
+    const y0 = A + 2.55, yf = A + .14 + (i % 3) * .09;
+    const y = Math.max(yf, y0 - 4.9 * q * q);
+    m.visible = fall && t > a;
+    let px = -3.4 + (i * 41 % 100) / 100 * 6.8;
+    let pz = -.9 + (i * 59 % 100) / 100 * 1.9;
+    // Keep falling clay away from woodsman's head
+    const near = Math.hypot(px - .1, pz - .55);
+    if (near < .85) px += (px >= .1 ? .9 : -.9);
+    m.position.set(px, y, pz);
+    m.rotation.set(q * 3.2 * (y > yf), i, 0);
+    m.scale.setScalar(Math.max(.01, 1 - ease(seg(t, s[2] + .1, s[2] + .85))));
+  });
+  if (t > cv0 && t < cv0 + 1.6) R.dusty.push([0, A + 1.0, .4, 5]), R.tick(t);
+  shake = t > cv0 && t < cv0 + 1.3 ? .72 * (1 - seg(t, cv0, cv0 + 1.3)) : 0;
+
+  // Groundwater creeping across cold floor (Sentence 4) -> cleared by barrier + dehumidifier (Sentence 5)
+  const waterIn = ease(seg(t, at(3, .08), at(3, .88)));
+  const dryOut = ease(seg(t, at(4, .32), at(4, .95)));
+  const waterH = waterIn * (1 - dryOut) * .48;
+  R.roast.water(waterH, t);
+  R.shaft.water(waterH, t);
+  R.lounge.water(waterH, t);
+  dampPuddle.visible = waterH > .01;
+  dampPuddle.position.y = A + .09 + waterH * .2;
+
+  // Sealed floor barrier + dehumidifier (Sentence 5)
+  arrive(barrier, t, at(4, .06), [0, -.4, 0], .55);
+  arrive(dehum, t, at(4, .36), [0, 1.8, .4], .5);
+  const dehumOn = seg(t, at(4, .58), at(4, .75));
+  dehumLed.material.emissiveIntensity = dehumOn * (2.2 + Math.sin(t * 6) * .4);
+
+  // Big steel drum roaster heating up + trapped smoke choking air (Sentence 6)
+  arrive(roaster, t, at(5, .05), [0, 2.2, 0], .6);
+  const roastHot = seg(t, at(5, .18), at(5, .45));
+  drumPivot.rotation.x = t * 2.2 * roastHot;
+  stirrer.rotation.y = -t * 1.8 * roastHot;
+  burnerFlame.at(t, [RX - .22, A + .85, -.2], roastHot * .85, {up: .38, spread: .36, size: .38, speed: 1.9});
+
+  const smokeBuilt = seg(t, at(5, .28), at(5, .95)) * (1 - ease(seg(t, at(6, .42), at(6, .95))));
+  roastSmoke.at(t, [RX - .22, A + 1.45, .1], smokeBuilt * .95, {up: 1.2, spread: 4.5, size: 1.35, speed: .28});
+
+  // Insulated flue straight to the surface (Sentence 7)
+  arrive(flue, t, at(6, .08), [0, 5.5, 0], .72);
+  const flueReady = seg(t, at(6, .45), at(6, .75));
+  cleanExhaust.at(t, [FX, 1.52, F - .12], flueReady * .72, {up: 2.1, spread: .55, size: .65, speed: .55});
+
+  // Copper lamps, tasting bar & cozy lounge (Sentence 8)
+  const lampsOn = seg(t, at(7, .1), at(7, .45));
+  copperLamps.forEach((l, i) => arrive(l, t, at(7, .05) + i * .1, [0, 1.4, 0], .45));
+  loungeFurn.forEach((o, i) => pop(o, t, at(7, .22) + i * .08));
+
+  // Warm ambient lighting progression
+  const workLight = .35 * seg(t, s[2], e[2]);
+  R.roast.lamp(workLight + lampsOn * .95, '#ffcb80');
+  R.shaft.lamp(workLight * .7 + lampsOn * .65, '#ffcb80');
+  R.lounge.lamp(workLight + lampsOn * 1.15, '#ffd08e');
+  dark(seg(t, at(5, .2), at(5, .9)) * .38 * (1 - flueReady) + lampsOn * .22);
+
+  // Woodsman actions (synced cleanly to every beat)
+  const Z = LZ + .44;
+  const fl = A + .13;
+  hero.act(t, [
+    {at: 0, x: 1.85, y: .1, z: .65, do: 'point', to: [0, .5, .25], face: -90},
+    // Descend down into the cellar shaft via ladder
+    {at: at(0, .52), x: 0, y: -.6, z: Z, dur: .02, do: 'hold', face: 180},
+    {at: at(0, .56), y: A + .08, dur: 1.25, do: 'hold', face: 180},
+    // Dig beneath drain & react to soft clay cave-in
+    {at: s[1], x: -.3, y: A + .08, z: .5, do: 'dig', face: -60},
+    {at: cv0 + .08, x: .1, y: A + .08, z: .55, do: 'crouch', face: 0},
+    // Build brick arches
+    {at: s[2] + .15, x: .25, y: A + .08, z: .42, do: 'work', face: -90},
+    // React to creeping groundwater
+    {at: at(3, .22), x: .35, y: A + .08, z: .6, do: 'look', face: 0},
+    // Lay sealed barrier & turn on dehumidifier
+    {at: at(4, .2), x: -.85, y: fl, z: .35, do: 'work', face: -90},
+    // Choking smoke as steel drum heats up
+    {at: at(5, .28), x: -.95, y: fl, z: .55, do: 'crouch', face: 0},
+    // Point up at insulated flue
+    {at: at(6, .45), x: -1.15, y: fl, z: .55, do: 'point', to: [FX, A + 2.4, F - .12], face: -80},
+    // Celebrate as copper lamps, bar & lounge appear
+    {at: at(7, .35), x: LX - .1, y: fl, z: .55, do: 'cheer', face: 0},
+    // Relaxing on the sofa for the reveal (also shown in 0-2s hook!)
+    {at: s[8] - .2, x: LX + .75, y: fl, z: -.36, do: 'sit', face: 0, dur: .9},
+  ]);
+
+  // Continuous camera move after the 2-second hook (zero cuts!)
+  cam(t, [
+    {at: 0, x: .5, y: .95, dist: 12.2, yaw: 14, pitch: 11},
+    {at: at(0, .5), x: .2, y: -1.7, dist: 14.5, yaw: 6, pitch: 6, dur: 2.0},
+    {at: s[1], x: 0, y: A + 1.25, dist: 13.5, yaw: -8, pitch: 6, dur: 1.5},
+    {at: s[2], x: -.4, y: A + 1.35, dist: 16.5, yaw: 8, pitch: 6, dur: 1.4},
+    {at: s[3], x: .2, y: A + 1.05, dist: 15.2, yaw: -7, pitch: 5, dur: 1.3},
+    {at: s[4], x: -1.1, y: A + 1.15, dist: 14.2, yaw: 8, pitch: 6, dur: 1.4},
+    {at: s[5], x: RX + .15, y: A + 1.35, dist: 13.2, yaw: -10, pitch: 6, dur: 1.4},
+    {at: s[6], x: FX + .65, y: -1.65, dist: 21.5, yaw: 9, pitch: 7, dur: 1.5},
+    {at: s[7], x: LX + .1, y: A + 1.35, dist: 15.2, yaw: -8, pitch: 6, dur: 1.6},
+    {at: s[8] - .1, x: .05, y: -1.45, dist: 33.5, yaw: 6, pitch: 6, dur: 2.0},
+  ]);
+};
+
+const SOUNDS = (s, e) => {
+  const a = (i, k) => lerp(s[i], e[i], k);
+  return [
+    [a(1, .18), 'thud', .85],
+    [a(1, .35), 'thud', .65],
+    [a(2, .12), 'thud', .45],
+    [a(2, .38), 'click', .4],
+    [a(3, .22), 'snap', .35],
+    [a(4, .42), 'click', .45],
+    [a(4, .6), 'ding', .35],
+    [a(5, .2), 'screech', .35],
+    [a(5, .45), 'thud', .5],
+    [a(6, .48), 'click', .5],
+    [a(7, .12), 'ding', .45],
+    [a(7, .35), 'thud', .35],
+    [a(8, .12), 'ding', .55],
+  ];
+};
+
+/* ═══════════════ SHOT END: do not edit below ═══════════════ */
+
+const plain = LINES.map((l) => l.replace(/\*/g, '')), weight = plain.map((l) => l.length + 6);
+let voice = null, total = SECONDS, S = [], E = [], words = [];
+/** finds the real pause between sentences in the voice, near where each sentence should end */
+const sync = () => {
+  const sum = weight.reduce((a, b) => a + b), a0 = {s: .15, e: SECONDS - 1.2}, gaps = [];
+  if (voice) { const d = voice.getChannelData(0), r = voice.sampleRate, n = Math.floor(r * .02), v = []; for (let i = 0; i + n < d.length; i += n) { let q = 0; for (let k = 0; k < n; k++) q += d[i + k] ** 2; v.push(Math.sqrt(q / n)); } const pk = [...v].sort((x, y) => x - y)[Math.floor(v.length * .95)], quiet = v.map((x) => x < pk * .07); a0.s = Math.max(0, quiet.indexOf(false)) * .02; a0.e = (quiet.lastIndexOf(false) + 1) * .02; for (let i = 0; i < quiet.length; i++) if (quiet[i]) { let j = i; while (quiet[j]) j++; if (i && j < quiet.length && (j - i) > 6) gaps.push({a: i * .02, b: j * .02}); i = j; } }
+  const span = a0.e - a0.s, N = LINES.length; let acc = 0; const want = weight.slice(0, -1).map((w) => a0.s + span * (acc += w) / sum); let pick = null;
+  if (gaps.length >= N - 1) { let best = gaps.map((g) => ({c: Math.abs((g.a + g.b) / 2 - want[0]) - (g.b - g.a) * 4, p: [g]})); for (let i = 1; i < N - 1; i++) best = gaps.map((g, k) => { let m = null; for (let q = 0; q < k; q++) if (best[q] && (!m || best[q].c < m.c)) m = best[q]; return m && {c: m.c + Math.abs((g.a + g.b) / 2 - want[i]) - (g.b - g.a) * 4, p: [...m.p, g]}; }); pick = best.filter(Boolean).sort((x, y) => x.c - y.c)[0]?.p; }
+  S = [a0.s]; E = []; for (let i = 0; i < N - 1; i++) { E.push(pick ? pick[i].a : want[i] - .1); S.push(pick ? pick[i].b : want[i] + .1); } E.push(a0.e); total = Math.max(a0.e + 1.6, voice ? voice.duration + .4 : SECONDS);
+  words = []; LINES.forEach((l, i) => { const w = l.split(/\s+/), c = w.map((x) => x.replace(/\*/g, '').length + 1.6 + (/[,]/.test(x) ? 3 : 0)), z = c.reduce((a, b) => a + b); let q = 0; w.forEach((x, k) => { words.push({x: x.replace(/[*.,]/g, '').toUpperCase(), hot: x.includes('*'), a: lerp(S[i], E[i], q / z), end: k === w.length - 1}); q += c[k]; }); });
+};
+const chunks = () => { const o = []; let g = []; for (const w of words) { g.push(w); if (w.end || g.length === 3 || g.map((q) => q.x).join(' ').length > 11) { o.push(g); g = []; } } return o; };
+const cv = $('out'), g2 = cv.getContext('2d'), vig = g2.createRadialGradient(W / 2, H * .45, H * .3, W / 2, H * .5, H * .68); vig.addColorStop(0, 'rgba(20,12,4,0)'); vig.addColorStop(1, 'rgba(20,12,4,.34)'); let CH = [];
+const frame = (t) => {
+  update(t, S, E); composer.render(); g2.drawImage(renderer.domElement, 0, 0, W, H); g2.fillStyle = vig; g2.fillRect(0, 0, W, H);
+  const i = CH.findLastIndex((c) => t >= c[0].a - .03); if (i < 0) return; const c = CH[i], next = CH[i + 1]?.[0].a ?? 1e9; if (t > Math.max(next, c[0].a) || (c.at(-1).end && t > E[S.findLastIndex((x) => x <= c[0].a + .001)] + .7)) return;
+  const pop = .86 + .14 * back(seg(t, c[0].a - .03, c[0].a + .13)); let fs = 104; g2.font = `900 ${fs}px Montserrat, sans-serif`; let wd = c.map((w) => g2.measureText(w.x).width), sp = 28, tw = wd.reduce((a, b) => a + b) + sp * (c.length - 1); if (tw > 940) { fs *= 940 / tw; g2.font = `900 ${fs}px Montserrat, sans-serif`; wd = c.map((w) => g2.measureText(w.x).width); sp *= 940 / tw; tw = 940; }
+  g2.save(); g2.translate(W / 2, H * .765); g2.scale(pop, pop); g2.lineJoin = 'round'; g2.textBaseline = 'middle'; let x = -tw / 2; c.forEach((w, k) => { g2.lineWidth = fs * .2; g2.strokeStyle = '#15120f'; g2.shadowColor = 'rgba(0,0,0,.35)'; g2.shadowBlur = 18; g2.shadowOffsetY = 8; g2.strokeText(w.x, x, 0); g2.shadowColor = 'transparent'; g2.fillStyle = w.hot ? '#ffd23f' : '#fff'; g2.fillText(w.x, x, 0); x += wd[k] + sp; }); g2.restore();
+};
+/** voice + sound effects in one track */
+const mix = async () => { const r = 48000, c = new OfflineAudioContext(2, Math.ceil(total * r), r); if (voice) { const b = c.createBufferSource(); b.buffer = voice; b.connect(c.destination); b.start(0); }
+  const nb = c.createBuffer(1, r, r), nd = nb.getChannelData(0); let sd = 3; for (let i = 0; i < r; i++) { sd = (sd * 16807) % 2147483647; nd[i] = sd / 1073741823 - 1; }
+  for (const [t, k, v] of SOUNDS(S, E)) { const g = c.createGain(); g.connect(c.destination); const vol = v * .32, tone = (f0, f1, d, type = 'sine') => { const o = c.createOscillator(); o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + d); o.connect(g); o.start(t); o.stop(t + d); }, hiss = (f, d, q = 1) => { const n = c.createBufferSource(), b = c.createBiquadFilter(); n.buffer = nb; b.type = 'bandpass'; b.frequency.value = f; b.Q.value = q; n.connect(b).connect(g); n.start(t); n.stop(t + d); }; const d = {thud: .28, click: .07, snap: .22, screech: .5, ding: .9}[k] ?? .2; g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(.0008, t + d); if (k === 'thud') tone(120, 42, d); if (k === 'click') hiss(2600, d, 2); if (k === 'snap') { hiss(1800, d, .7); tone(320, 60, d, 'triangle'); } if (k === 'screech') hiss(3400, d, 9); if (k === 'ding') { tone(1318, 1316, d); } }
+  return c.startRendering(); };
+const say = (m) => { $('msg').textContent = m; };
+let ac, node, playing = false, t0 = 0, busy = false, noVoiceOk = false;
+/** the buttons work only when the page is ready, and never while the video is being made */
+const lock = (on) => { document.body.classList.toggle('lock', on); for (const k of ['people', 'file', 'board', 'play', 'save', 'seek']) $(k).disabled = on; };
+renderer.domElement.addEventListener('webglcontextlost', () => say('The graphics card stopped. Close other tabs and programs, then reload this page.'));
+const stop = () => { playing = false; try { node?.stop(); } catch {} $('play').textContent = '4. Play preview'; };
+$('file').onchange = async (ev) => { const f = ev.target.files[0]; ev.target.value = ''; if (!f) return; stop(); say('Adding the voice…'); try { voice = await new AudioContext().decodeAudioData(await f.arrayBuffer()); ready(); say(`Voice added: ${voice.duration.toFixed(1)} s. Press play to check it.`); } catch (e) { console.warn(e); say('That file has no sound this page can read. Choose the voice you downloaded from AI Studio (WAV or MP3).'); } };
+$('play').onclick = async () => { if (playing) return stop(); ac ??= new AudioContext(); $('play').disabled = true; let b; try { b = await mix(); await ac.resume(); } catch (e) { console.error(e); return say('The preview could not start: ' + e.message + '. Send this line to Gemini and ask for the fixed file.'); } finally { $('play').disabled = false; } node = ac.createBufferSource(); node.buffer = b; node.connect(ac.destination); node.start(); t0 = ac.currentTime; playing = true; $('play').textContent = 'Stop'; const loop = () => { if (!playing) return; const t = ac.currentTime - t0; if (t >= total) return stop(); frame(t); $('seek').value = t / total; requestAnimationFrame(loop); }; loop(); };
+$('seek').oninput = (e) => { stop(); frame(e.target.value * total); };
+/** renders every frame one by one, so that the file is perfectly smooth even on a slow computer.
+ *  Always a real MP4 (H.264 picture + AAC sound), the kind every phone, gallery and app plays. Never change it to WebM, VP9 or Opus. */
+const exportMp4 = async (from = 0, to = total) => {
+  const MB = await import('mediabunny'), au = await mix(), n0 = Math.round(from * FPS), n = Math.round((to - from) * FPS), rest = () => new Promise((r) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); }); // keeps going when another tab is in front
+  const aac = {codec: 'aac', bitrate: 192000}; if (!await MB.canEncodeAudio('aac', {numberOfChannels: 2, sampleRate: 48000, bitrate: 192000}).catch(() => false)) (await import('aac-encoder')).registerAacEncoder(); // browsers without AAC get a built-in one
+  const i0 = Math.round(from * 48000), i1 = Math.min(au.length, Math.round(to * 48000)), cut = new AudioBuffer({length: i1 - i0, numberOfChannels: 2, sampleRate: 48000}); for (const c of [0, 1]) cut.copyToChannel(au.getChannelData(c).subarray(i0, i1), c);
+  const draw = async (i) => { frame((n0 + i) / FPS); if (i % 15 === 0) { say(`Rendering ${Math.round(i / n * 100)}%. Keep this tab open.`); await rest(); } };
+  const pack = async (fill) => { const o = new MB.Output({format: new MB.Mp4OutputFormat({fastStart: 'in-memory'}), target: new MB.BufferTarget()}), v = new MB.EncodedVideoPacketSource('avc'), s = new MB.AudioBufferSource(aac); o.addVideoTrack(v, {frameRate: FPS}); o.addAudioTrack(s); await o.start(); const sound = s.add(cut).then(() => s.close()); await Promise.all([sound, fill(v).then(() => v.close())]); await o.finalize(); return new Blob([o.target.buffer], {type: 'video/mp4'}); };
+  const fast = (vc) => pack(async (v) => { let err = null, q = Promise.resolve(); const ve = new VideoEncoder({output: (c, m) => { q = q.then(() => v.add(MB.EncodedPacket.fromEncodedChunk(c), m)); q.catch((e) => { err = e; }); }, error: (e) => { err = e; }}); ve.configure(vc);
+    try { for (let i = 0; i < n; i++) { if (err) throw err; await draw(i); const f = new VideoFrame(cv, {timestamp: i * 1e6 / FPS, duration: 1e6 / FPS}); ve.encode(f, {keyFrame: i % 120 === 0}); f.close(); while (ve.encodeQueueSize > 6 && !err) await rest(); } await ve.flush(); await q; if (err) throw err; } finally { if (ve.state !== 'closed') ve.close(); } });
+  if ('VideoEncoder' in window) for (const [codec, hardwareAcceleration] of [['avc1.64002a', 'no-preference'], ['avc1.64002a', 'prefer-software'], ['avc1.4d002a', 'no-preference'], ['avc1.42002a', 'no-preference'], ['avc1.42002a', 'prefer-software']]) {
+    const vc = {codec, width: W, height: H, bitrate: 24e6, framerate: FPS, latencyMode: 'quality', hardwareAcceleration, avc: {format: 'avc'}}; try { if ((await VideoEncoder.isConfigSupported(vc)).supported) return await fast(vc); } catch (e) { console.warn('encoder failed, trying the next one', e?.message ?? e); } }
+  // no H.264 in this browser: a built-in encoder makes it (slower, same MP4)
+  if (!window.HME) await new Promise((ok, no) => { const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/h264-mp4-encoder@1.0.12/embuild/dist/h264-mp4-encoder.web.js'; s.onload = ok; s.onerror = () => no(new Error('encoder not loaded')); document.head.append(s); });
+  const he = await HME.createH264MP4Encoder(); let raw; try { Object.assign(he, {width: W, height: H, frameRate: FPS, kbps: 24000, speed: 10, groupOfPictures: 120}); he.initialize(); for (let i = 0; i < n; i++) { await draw(i); he.addFrameRgba(g2.getImageData(0, 0, W, H).data); } he.finalize(); raw = he.FS.readFile(he.outputFilename); } finally { he.delete(); }
+  return pack(async (v) => { const inp = new MB.Input({source: new MB.BufferSource(raw), formats: MB.ALL_FORMATS}), tr = await inp.getPrimaryVideoTrack(), m = {decoderConfig: await tr.getDecoderConfig()}; for await (const p of new MB.EncodedPacketSink(tr).packets()) await v.add(p, m); });
+};
+/** storyboard: two pictures of every sentence on one page, to check the shots before the video is made */
+const storyboard = (w = 270) => { const h = w * 16 / 9, L = [...LINES.keys()].flatMap((i) => [[i, .3], [i, .85]]), n = 6, rh = h + 86, c = document.createElement('canvas'); c.width = n * (w + 12) + 12; c.height = Math.ceil(L.length / n) * (rh + 12) + 12; const x = c.getContext('2d'); x.fillStyle = '#17161a'; x.fillRect(0, 0, c.width, c.height); L.forEach(([i, p], k) => { const t = lerp(S[i], E[i], p), X = 12 + (k % n) * (w + 12), Y = 12 + Math.floor(k / n) * (rh + 12); frame(t); x.drawImage(cv, X, Y, w, h); x.fillStyle = '#ffd23f'; x.font = '700 17px system-ui'; x.fillText(`Shot ${i + 1}${p < .5 ? 'a' : 'b'}   ${t.toFixed(1)} s`, X + 2, Y + h + 22); x.fillStyle = '#ddd'; x.font = '14px system-ui'; let l = '', y = Y + h + 42; for (const q of plain[i].split(' ')) { if (x.measureText(l + q).width > w - 6) { x.fillText(l, X + 2, y); l = ''; y += 17; } l += q + ' '; } x.fillText(l, X + 2, y); }); return c; };
+/** adds the people file. Remembers it for the next video */
+const showCast = () => { const ok = !!CAST.data; $('who').className = ok ? 'alt' : ''; $('who').firstChild.textContent = ok ? '1. Person added ✓' : '1. Add person'; $('who').hidden = !CAST.used; };
+const noPerson = () => CAST.used && !CAST.data && (say('First click "Add person" and choose the file 3d-people.json.'), true);
+$('people').onchange = async (ev) => { const f = ev.target.files[0]; ev.target.value = ''; if (!f) return; stop(); say('Adding the person…'); try { const d = JSON.parse(await f.text()); if (!d.builder) throw new Error('other file'); CAST.data = d; await Promise.all(CAST.wait.splice(0).map((c) => c())); showCast(); ready(); let kept = true; try { await store('readwrite', (s) => s.put(d, 'people')); } catch { kept = false; } say(kept ? 'Person added. This browser remembers it for your next videos.' : 'Person added.'); } catch (e) { console.warn(e); say('That is not the people file. Choose 3d-people.json.'); } };
+$('board').onclick = () => { if (noPerson()) return; stop(); say('Drawing the storyboard…'); setTimeout(() => { try { const u = storyboard().toDataURL('image/jpeg', .9), d = document.createElement('div'); d.id = 'sheet'; d.innerHTML = '<p>Check every shot. Then tell Gemini the shot number and what to change. Click anywhere to close.</p>'; const m = new Image(); m.src = u; d.append(m); d.onclick = () => d.remove(); document.body.append(d); ready(); say('Storyboard ready.'); } catch (e) { console.error(e); say('The storyboard could not be drawn: ' + e.message + '. Send this line to Gemini and ask for the fixed file.'); } }, 50); };
+$('save').onclick = async () => { if (busy || noPerson()) return; if (window.self !== window.top) return say('The video can only be saved from the downloaded file. Click Export, then Download code, and open that file in Chrome.'); if (!voice && !noVoiceOk) { noVoiceOk = true; return say('There is no voice yet. Add it with button 2, or click Download video again to save it without a voice.'); } busy = true; stop(); $('again').hidden = true; lock(true); try { const b = await exportMp4(), a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = 'my-short.mp4'; a.click(); Object.assign($('again'), {href: a.href, download: 'my-short.mp4', hidden: false}); say('Done. Look for my-short.mp4 in your downloads (Ctrl + J). Not there? Click the green button.'); } catch (e) { console.error(e); say('The MP4 could not be made here. Check your internet, then open this file in Chrome on a computer and try again.'); } finally { busy = false; lock(false); } };
+const ready = () => { sync(); CH = chunks(); frame(+$('seek').value * total); };
+lock(true); say('Loading the place, furniture and people. The first time can take a minute…'); await Promise.race([Promise.all(loads), new Promise((r) => setTimeout(r, 120000))]); await document.fonts.load('900 100px Montserrat', 'A').catch(() => {}); showCast(); ready(); lock(false); if (!noPerson()) say('Ready. Add your voiceover, then play.'); if (missing.length) say(`${missing.length} ${missing.length > 1 ? 'things' : 'thing'} did not load. Check your internet and reload the page before you save the video.`);
+window.ENGINE = {frame, storyboard, exportMp4, mix, FPS, W, H, missing: () => missing.length, castReady: () => !!CAST.data, times: () => ({S, E, total}), setVoice: async (buf) => { voice = await new AudioContext().decodeAudioData(buf); ready(); }};
+</script></body></html>
